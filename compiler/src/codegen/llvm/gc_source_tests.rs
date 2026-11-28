@@ -1438,7 +1438,12 @@ void fixture_gc_noop(void) {}
 "#,
     )
     .unwrap();
-    let mut linker = std::process::Command::new("clang");
+    // The C compiler that `taro` itself links native Linux programs with.
+    let mut linker = std::process::Command::new(if cfg!(target_os = "linux") {
+        "cc"
+    } else {
+        "clang"
+    });
     linker.arg(if cfg!(target_os = "macos") {
         "-dynamiclib"
     } else {
