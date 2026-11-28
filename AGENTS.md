@@ -10,6 +10,8 @@
 
 - The checkout plus Taro temp caches must stay below 15 GiB. `development/scripts/disk_guard.py`
   enforces this; the build/test scripts and `make` build targets run it automatically.
+  CI runners skip it because they start empty (`CI` is set); do not set `CI` or
+  `TARO_DISK_GUARD=0` locally to get around the budget.
 - Run `make disk-usage` to inspect and `make disk-guard` to prune after raw `cargo` builds.
 - Build validation SDKs in a temporary directory and delete them afterwards
   (`test_all.py --disposable-dist`); never leave SDK copies, logs or binaries under `tmp/`.

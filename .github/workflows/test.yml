@@ -24,9 +24,6 @@ concurrency:
 env:
   RUST_TOOLCHAIN: nightly-2026-07-27
   CARGO_TERM_COLOR: always
-  # The 15 GiB budget is for development checkouts; runners hold LLVM too.
-  TARO_DISK_LIMIT_GIB: "40"
-  TARO_DISK_TARGET_GIB: "30"
   # As in the SDK build, so no job depends on the image's zlib headers.
   LIBZ_SYS_STATIC: "1"
 
