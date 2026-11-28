@@ -357,7 +357,7 @@ fn definitions_follow_qualified_paths_and_resolved_fields() {
         server.response(21)["contents"]["value"]
             .as_str()
             .unwrap()
-            .ends_with("Packet")
+            .contains("Packet")
     );
 }
 
@@ -618,7 +618,10 @@ fn registered_file_events_invalidate_cached_disk_sources() {
     let text = "func inspect() { result := selected(); _ = result }";
     server.open(active.as_str(), text);
     server.request(2, "textDocument/hover", at(active.as_str(), text, "result"));
-    assert_eq!(server.response(2)["contents"]["value"], "int32");
+    assert_eq!(
+        server.response(2)["contents"]["value"],
+        "```taro\nresult: int32\n```"
+    );
 
     fs::write(&definitions, "func selected() -> bool { true }").unwrap();
     server.notify(
@@ -626,7 +629,10 @@ fn registered_file_events_invalidate_cached_disk_sources() {
         json!({"changes": [{"uri": as_uri(&definitions).as_str(), "type": 2}]}),
     );
     server.request(3, "textDocument/hover", at(active.as_str(), text, "result"));
-    assert_eq!(server.response(3)["contents"]["value"], "bool");
+    assert_eq!(
+        server.response(3)["contents"]["value"],
+        "```taro\nresult: bool\n```"
+    );
 }
 
 #[test]
@@ -911,7 +917,8 @@ fn definitions_continue_inside_sdk_sources() {
     copy_std(&std);
     let entry = as_uri(&std.join("src/lsp_navigation_entry.tr"));
     let sibling = as_uri(&std.join("src/lsp_navigation_target.tr"));
-    let entry_text = "public func sdkEntry() -> int32 { std::sdkTarget() }\n";
+    let entry_text =
+        "/// Calls the target.\npublic func sdkEntry() -> int32 { std::sdkTarget() }\n";
     let sibling_text = "public func sdkTarget() -> int32 { 42 }\n";
     fs::write(entry.to_file_path().unwrap(), entry_text).unwrap();
     fs::write(sibling.to_file_path().unwrap(), sibling_text).unwrap();
@@ -952,6 +959,15 @@ fn definitions_continue_inside_sdk_sources() {
         at(active.as_str(), active_text, "sdkEntry"),
     );
     assert_eq!(server.response(2)["uri"], entry.as_str());
+    server.request(
+        30,
+        "textDocument/hover",
+        at(active.as_str(), active_text, "sdkEntry"),
+    );
+    assert_eq!(
+        server.response(30)["contents"]["value"],
+        "```taro\npublic func sdkEntry() -> int32\n```\n\nCalls the target."
+    );
 
     server.open(entry.as_str(), entry_text);
     server.request(
@@ -1097,7 +1113,10 @@ fn editor_features_follow_two_unsaved_files_and_clear_repaired_diagnostics() {
         "textDocument/hover",
         at(active.as_str(), &changed, "value"),
     );
-    assert_eq!(server.response(4)["contents"]["value"], "string");
+    assert_eq!(
+        server.response(4)["contents"]["value"],
+        "```taro\nvalue: string\n```"
+    );
 
     let dot = changed.replace("_ = item.show()", "item.");
     server.change(active.as_str(), 3, &dot);
@@ -1145,7 +1164,10 @@ fn editor_features_follow_two_unsaved_files_and_clear_repaired_diagnostics() {
     }
     let qualifier = at(active.as_str(), &changed, "Sample::make");
     server.request(6, "textDocument/hover", qualifier.clone());
-    assert_eq!(server.response(6)["contents"]["value"], "Sample");
+    assert_eq!(
+        server.response(6)["contents"]["value"],
+        "```taro\nstruct Sample\n```"
+    );
     server.request(7, "textDocument/definition", qualifier);
     let definition = server.response(7);
     assert_eq!(definition["uri"], definitions.as_str());
@@ -1349,7 +1371,10 @@ fn navigation_continues_while_another_file_has_errors() {
     write_package(
         &package,
         &[
-            ("helpers.tr", "func helper() -> int32 { 4 }\n"),
+            (
+                "helpers.tr",
+                "/// Four, always.\nfunc helper() -> int32 { 4 }\n",
+            ),
             ("broken.tr", broken_text),
             ("main.tr", main_text),
         ],
@@ -1384,7 +1409,141 @@ fn navigation_continues_while_another_file_has_errors() {
         "textDocument/hover",
         at(main.as_str(), main_text, "total"),
     );
-    assert_eq!(server.response(3)["contents"]["value"], "int32");
-    server.request(4, "shutdown", Value::Null);
-    assert_eq!(server.response(4), Value::Null);
+    assert_eq!(
+        server.response(3)["contents"]["value"],
+        "```taro\ntotal: int32\n```"
+    );
+    server.request(
+        4,
+        "textDocument/hover",
+        at(main.as_str(), main_text, "helper"),
+    );
+    assert_eq!(
+        server.response(4)["contents"]["value"],
+        "```taro\nfunc helper() -> int32\n```\n\nFour, always."
+    );
+    server.request(5, "shutdown", Value::Null);
+    assert_eq!(server.response(5), Value::Null);
+}
+
+#[test]
+fn outline_references_and_symbols_cover_the_package() {
+    let fixture = Fixture::new();
+    let package = fixture.root.canonicalize().unwrap().join("app");
+    let shapes_text = concat!(
+        "/// A point on the grid.\n",
+        "struct Point { x: int32, y: int32 }\n",
+        "extend Point {\n",
+        "    func sum() -> int32 { self.x + self.y }\n",
+        "}\n",
+        "enum Mode { case fast, slow }\n",
+    );
+    let main_text = concat!(
+        "func run() -> int32 {\n",
+        "    origin := Point { x: 1, y: 2 }\n",
+        "    total := origin.sum()\n",
+        "    total + origin.sum()\n",
+        "}\n",
+    );
+    write_package(
+        &package,
+        &[("shapes.tr", shapes_text), ("main.tr", main_text)],
+    );
+    let shapes = as_uri(&package.join("src/shapes.tr"));
+    let main = as_uri(&package.join("src/main.tr"));
+    let mut server = Session::spawn(&mut fixture.command(), Message::read);
+    server.initialize(&[&package]);
+    server.open(shapes.as_str(), shapes_text);
+    server.diagnostics(shapes.as_str(), |items| items.is_empty());
+
+    server.request(
+        2,
+        "textDocument/documentSymbol",
+        json!({ "textDocument": { "uri": shapes.as_str() } }),
+    );
+    fn outline(symbols: &Value) -> Vec<String> {
+        let mut names = Vec::new();
+        for symbol in symbols.as_array().unwrap() {
+            let children = outline(symbol.get("children").unwrap_or(&json!([])));
+            let name = symbol["name"].as_str().unwrap();
+            if children.is_empty() {
+                names.push(name.to_owned());
+            } else {
+                names.push(format!("{name} {{ {} }}", children.join(", ")));
+            }
+        }
+        names
+    }
+    assert_eq!(
+        outline(&server.response(2)),
+        [
+            "Point { x, y }",
+            "extend Point { sum }",
+            "Mode { fast, slow }"
+        ]
+    );
+
+    // Hovering a declaration's own name shows its summary.
+    server.request(
+        3,
+        "textDocument/hover",
+        at(shapes.as_str(), shapes_text, "Point {"),
+    );
+    assert_eq!(
+        server.response(3)["contents"]["value"],
+        "```taro\nstruct Point\n```\n\nA point on the grid."
+    );
+
+    server.open(main.as_str(), main_text);
+    server.diagnostics(main.as_str(), |items| items.is_empty());
+    let lines = |response: Value| {
+        let mut found: Vec<_> = response
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|location| {
+                let file = location["uri"]
+                    .as_str()
+                    .unwrap()
+                    .rsplit('/')
+                    .next()
+                    .unwrap();
+                let start = &location["range"]["start"];
+                format!("{file}:{}:{}", start["line"], start["character"])
+            })
+            .collect();
+        found.sort();
+        found
+    };
+    let method = at(main.as_str(), main_text, "sum()");
+    let mut with_declaration = method.clone();
+    with_declaration["context"] = json!({ "includeDeclaration": true });
+    server.request(4, "textDocument/references", with_declaration);
+    assert_eq!(
+        lines(server.response(4)),
+        ["main.tr:2:20", "main.tr:3:19", "shapes.tr:3:9"]
+    );
+    let mut definition = at(shapes.as_str(), shapes_text, "sum()");
+    definition["context"] = json!({ "includeDeclaration": true });
+    server.request(8, "textDocument/references", definition);
+    assert_eq!(
+        lines(server.response(8)),
+        ["main.tr:2:20", "main.tr:3:19", "shapes.tr:3:9"]
+    );
+    let mut local = at(main.as_str(), main_text, "origin");
+    local["context"] = json!({ "includeDeclaration": false });
+    server.request(5, "textDocument/references", local);
+    assert_eq!(lines(server.response(5)), ["main.tr:2:13", "main.tr:3:12"]);
+
+    server.request(6, "workspace/symbol", json!({ "query": "su" }));
+    let symbols = server.response(6);
+    let [symbol] = symbols.as_array().unwrap().as_slice() else {
+        panic!("one symbol matches: {symbols}");
+    };
+    assert_eq!(symbol["name"], "sum");
+    assert_eq!(symbol["containerName"], "Point");
+    assert_eq!(symbol["location"]["uri"], shapes.as_str());
+
+    server.request(7, "shutdown", Value::Null);
+    assert_eq!(server.response(7), Value::Null);
 }

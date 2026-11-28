@@ -281,6 +281,7 @@ pub(crate) fn collect(
     let mut declarations = HeaderSites {
         gcx,
         signatures: FxHashMap::default(),
+        extension_targets: FxHashMap::default(),
     };
     hir::walk_package(&mut declarations, package);
     gcx.resolution_output(gcx.package_index())
@@ -298,6 +299,7 @@ pub(super) fn collect_function(
     let mut headers = HeaderSites {
         gcx,
         signatures: FxHashMap::default(),
+        extension_targets: FxHashMap::default(),
     };
     headers.record(id, [function.signature.span]);
     headers.capture(id)
@@ -306,6 +308,9 @@ pub(super) fn collect_function(
 struct HeaderSites<'ctx> {
     gcx: Gcx<'ctx>,
     signatures: FxHashMap<DefinitionID, blake3::Hash>,
+    /// Extensions have no name. Their record is located at, and named
+    /// after, the extended type so editors can group the members.
+    extension_targets: FxHashMap<DefinitionID, Span>,
 }
 
 impl HeaderSites<'_> {
@@ -325,7 +330,20 @@ impl HeaderSites<'_> {
                 signature: self.signatures.get(&id).copied(),
             })
         };
-        let location = DeclarationKey::capture(gcx, id)?;
+        let location = match self.extension_targets.get(&id) {
+            Some(&target) => DeclarationKey {
+                package: gcx.package_ident(id.package())?.into(),
+                name: gcx
+                    .dcx()
+                    .source_text(target)?
+                    .split_whitespace()
+                    .collect::<Vec<_>>()
+                    .join(" "),
+                kind: DefinitionKind::Impl,
+                source: SourceRange::capture(gcx, target)?,
+            },
+            None => DeclarationKey::capture(gcx, id)?,
+        };
         if location.name.is_empty() || location.source.start == location.source.end {
             return None;
         }
@@ -342,7 +360,10 @@ impl HeaderSites<'_> {
             declaration: component(id)?,
         };
         #[cfg(test)]
-        gcx.dcx().analysis_work.indexed_declarations.update(|count| count + 1);
+        gcx.dcx()
+            .analysis_work
+            .indexed_declarations
+            .update(|count| count + 1);
         Some(DeclarationRecord { anchor, location })
     }
 
@@ -371,6 +392,7 @@ impl HirVisitor for HeaderSites<'_> {
     }
 
     fn visit_impl(&mut self, node: &hir::Impl, id: DefinitionID) {
+        self.extension_targets.insert(id, node.target.span);
         self.record(
             id,
             std::iter::once(node.target.span)

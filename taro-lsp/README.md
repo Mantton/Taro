@@ -43,7 +43,7 @@ The pilot reports typed analysis as unavailable when that target or source ident
 
 ## Use in VS Code
 
-The Taro extension launches the installed server for local `.tr` documents. Set `taro.languageServer.path` when `taro-lsp` is outside the editor's executable search path. Set `taro.sdk.path` to choose an SDK explicitly, or `taro.languageServer.bundle` for a portable installation; the bundle wins when both are set. Changing these settings restarts the server. These settings can be set in user settings or in a trusted workspace. The pilot provides live diagnostics, inferred-type hover, go-to-definition and member completion after a dot.
+The Taro extension launches the installed server for local `.tr` documents. Set `taro.languageServer.path` when `taro-lsp` is outside the editor's executable search path. Set `taro.sdk.path` to choose an SDK explicitly, or `taro.languageServer.bundle` for a portable installation; the bundle wins when both are set. Changing these settings restarts the server. These settings can be set in user settings or in a trusted workspace. The server provides live diagnostics, hover, go-to-definition, find references, a document outline, workspace symbol search and member completion after a dot. Hover shows a declaration's signature as written and the `///` doc comment above it, or a local's inferred type. References, the outline and symbol search cover the packages that have finished a check.
 
 Go to Definition follows the identifier under the cursor in a qualified path. A named namespace or explicit `mod` goes to its declaration. Modules defined only by a directory have no source location. Stored field accesses and explicit struct literal labels go to the selected field declaration, including inherited fields. Struct literal shorthand follows the local binding.
 
@@ -78,7 +78,7 @@ CARGO_TARGET_DIR="$PWD/target" cargo test --manifest-path taro-lsp/Cargo.toml
 
 The tests cover stdio lifecycle, unsaved inputs in the actual compiler worker, crash and hang recovery, and outdated replies arriving after new edits. The private protocol is versioned with the executable.
 
-The worker keeps checking a package after semantic errors, so hover, definition and completion still work in the parts that check. It publishes the same diagnostics as `taro check`; errors past that point can follow from the first ones. If the recovering check panics, the worker logs the panic and falls back to the strict check. After compiler changes, run the recovering check over every invalid language fixture. The sweep reports any panics, hangs or fixtures that lose all navigation facts:
+The worker keeps checking a package after semantic errors, so hover, definition and completion still work in the parts that check. Lexing continues past a broken literal, which stands in as an empty string; only an unterminated block comment hides the rest of its file. It publishes the same diagnostics as `taro check`; errors past that point can follow from the first ones. If the recovering check panics, the worker logs the panic and falls back to the strict check. After compiler changes, run the recovering check over every invalid language fixture. The sweep reports any panics, hangs or fixtures that lose all navigation facts:
 
 ```sh
 python3 -B development/scripts/lsp_error_recovery_sweep.py --bin target/release/taro-lsp --sdk "$TARO_HOME"

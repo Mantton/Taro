@@ -17,11 +17,13 @@ use lsp_server::{Connection, ErrorCode, Message, Notification, Request, RequestI
 use lsp_types::{
     CompletionOptions, CompletionParams, DidChangeTextDocumentParams, DidChangeWatchedFilesParams,
     DidChangeWatchedFilesRegistrationOptions, DidChangeWorkspaceFoldersParams,
-    DidCloseTextDocumentParams, DidOpenTextDocumentParams, FileSystemWatcher, GotoDefinitionParams,
-    HoverParams, HoverProviderCapability, InitializeParams, MessageType, OneOf,
-    PublishDiagnosticsParams, Registration, RegistrationParams, ServerCapabilities,
-    TextDocumentPositionParams, TextDocumentSyncCapability, TextDocumentSyncKind,
-    TextDocumentSyncOptions, Uri, WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities,
+    DidCloseTextDocumentParams, DidOpenTextDocumentParams, DocumentSymbolParams,
+    DocumentSymbolResponse, FileSystemWatcher, GotoDefinitionParams, HoverParams,
+    HoverProviderCapability, InitializeParams, MessageType, OneOf, PublishDiagnosticsParams,
+    ReferenceParams, Registration, RegistrationParams, ServerCapabilities,
+    TextDocumentSyncCapability, TextDocumentSyncKind, TextDocumentSyncOptions, Uri,
+    WorkspaceFoldersServerCapabilities, WorkspaceServerCapabilities, WorkspaceSymbolParams,
+    WorkspaceSymbolResponse,
     notification::{self, Notification as _},
     request::{self, Request as _},
 };
@@ -54,6 +56,9 @@ pub fn run(launch: Launch, installed_std: Option<PathBuf>) -> Result<()> {
         )),
         hover_provider: Some(HoverProviderCapability::Simple(true)),
         definition_provider: Some(OneOf::Left(true)),
+        references_provider: Some(OneOf::Left(true)),
+        document_symbol_provider: Some(OneOf::Left(true)),
+        workspace_symbol_provider: Some(OneOf::Left(true)),
         completion_provider: Some(CompletionOptions {
             trigger_characters: Some(vec![".".into()]),
             ..CompletionOptions::default()
@@ -160,6 +165,8 @@ enum QueryKind {
     Hover,
     Definition,
     Completion,
+    References { include_declaration: bool },
+    DocumentSymbols,
 }
 
 struct EditorQuery {
@@ -341,16 +348,57 @@ impl Server {
     }
 
     fn request(&mut self, connection: &Connection, request: Request) -> Result<()> {
+        let at = |kind, params: lsp_types::TextDocumentPositionParams| {
+            (kind, params.text_document.uri, params.position)
+        };
         let decoded = match request.method.as_str() {
             request::HoverRequest::METHOD => serde_json::from_value::<HoverParams>(request.params)
-                .map(|params| (QueryKind::Hover, params.text_document_position_params)),
+                .map(|params| at(QueryKind::Hover, params.text_document_position_params)),
             request::GotoDefinition::METHOD => {
                 serde_json::from_value::<GotoDefinitionParams>(request.params)
-                    .map(|params| (QueryKind::Definition, params.text_document_position_params))
+                    .map(|params| at(QueryKind::Definition, params.text_document_position_params))
             }
             request::Completion::METHOD => {
                 serde_json::from_value::<CompletionParams>(request.params)
-                    .map(|params| (QueryKind::Completion, params.text_document_position))
+                    .map(|params| at(QueryKind::Completion, params.text_document_position))
+            }
+            request::References::METHOD => {
+                serde_json::from_value::<ReferenceParams>(request.params).map(|params| {
+                    let kind = QueryKind::References {
+                        include_declaration: params.context.include_declaration,
+                    };
+                    at(kind, params.text_document_position)
+                })
+            }
+            request::DocumentSymbolRequest::METHOD => {
+                serde_json::from_value::<DocumentSymbolParams>(request.params).map(|params| {
+                    let origin = lsp_types::Position::default();
+                    (QueryKind::DocumentSymbols, params.text_document.uri, origin)
+                })
+            }
+            request::WorkspaceSymbolRequest::METHOD => {
+                // Symbols come from whichever packages have finished a check.
+                return match serde_json::from_value::<WorkspaceSymbolParams>(request.params) {
+                    Ok(params) => {
+                        let symbols = features::workspace_symbols(
+                            self.workspaces
+                                .values()
+                                .chain(self.std_workspace.iter().map(|std| &std.supervisor)),
+                            &params.query,
+                        );
+                        send_value(
+                            connection,
+                            request.id,
+                            serde_json::to_value(WorkspaceSymbolResponse::Flat(symbols))?,
+                        )
+                    }
+                    Err(error) => send_error(
+                        connection,
+                        request.id,
+                        ErrorCode::InvalidParams,
+                        &error.to_string(),
+                    ),
+                };
             }
             _ => {
                 return send_error(
@@ -361,13 +409,7 @@ impl Server {
                 );
             }
         };
-        let (
-            kind,
-            TextDocumentPositionParams {
-                text_document,
-                position,
-            },
-        ) = match decoded {
+        let (kind, uri, position) = match decoded {
             Ok(decoded) => decoded,
             Err(error) => {
                 return send_error(
@@ -378,7 +420,7 @@ impl Server {
                 );
             }
         };
-        let Some(path) = file_path(&text_document.uri) else {
+        let Some(path) = file_path(&uri) else {
             return send_value(connection, request.id, Value::Null);
         };
         let Some((workspace_instance, workspace_revision)) = self
@@ -462,6 +504,18 @@ impl Server {
                 &query.path,
                 query.position,
             ))?,
+            QueryKind::References {
+                include_declaration,
+            } => serde_json::to_value(features::references(
+                workspace,
+                &query.path,
+                query.position,
+                include_declaration,
+            ))?,
+            QueryKind::DocumentSymbols => serde_json::to_value(
+                features::document_symbols(workspace, &query.path)
+                    .map(DocumentSymbolResponse::Nested),
+            )?,
         };
         send_value(connection, query.id.clone(), value)?;
         Ok(true)

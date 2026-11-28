@@ -12,11 +12,12 @@ use crate::{
             AdtKind, AliasKind, ClosureKind, Const, ConstKind, ConstValue, FloatTy,
             FunctionPointerEffects, GenericArgument, GenericArguments, IntTy, Ty, TyKind, UIntTy,
         },
-        resolve::models::DefinitionKind,
         tycheck::results::TypeCheckResults,
     },
     span::{Position, Span},
 };
+
+pub use crate::sema::resolve::models::{DefinitionKind, VariantCtorKind};
 
 use super::{
     Compiler,
