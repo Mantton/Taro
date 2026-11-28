@@ -155,3 +155,23 @@ fn a_cyclic_interface_inheritance_terminates() {
         .recv_timeout(std::time::Duration::from_secs(30))
         .expect("analysis of a cyclic interface should finish");
 }
+
+#[test]
+fn an_unterminated_string_keeps_the_rest_of_the_file() {
+    assert_recovers("func broken() { var text = \"unterminated\n}");
+}
+
+#[test]
+fn an_unterminated_interpolation_keeps_the_rest_of_the_file() {
+    assert_recovers("func broken() { var text = \"${unterminated\n}");
+}
+
+#[test]
+fn an_invalid_character_keeps_the_rest_of_the_file() {
+    assert_recovers("func broken() { var value = 1 § 2 }");
+}
+
+#[test]
+fn an_invalid_escape_keeps_the_rest_of_its_line() {
+    assert_recovers("func broken() { var text = \"\\z\" }");
+}
