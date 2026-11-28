@@ -1350,10 +1350,11 @@ fn compile_link_run_with_metadata<'gcx>(
     )
     .unwrap_or_else(|_| panic!("GC source emitter"));
     emitter.gc_metadata_test_hook = hook;
+    // The image is linked as a shared library and loaded into this process.
     emitter.target_machine = gcx
         .store
         .target_layout
-        .create_target_machine(
+        .create_pic_target_machine(
             gcx.dcx(),
             if optimized {
                 BuildProfile::Release

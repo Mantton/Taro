@@ -249,6 +249,29 @@ impl TargetLayout {
         profile: BuildProfile,
         optimization: OptimizationMode,
     ) -> CompileResult<TargetMachine> {
+        self.target_machine_with_reloc(dcx, profile, optimization, RelocMode::Default)
+    }
+
+    /// A target machine that emits position-independent code, for tests that
+    /// load emitted objects into the test process as a shared library. Taro
+    /// executables stay position-dependent on Linux.
+    #[cfg(test)]
+    pub(crate) fn create_pic_target_machine(
+        &self,
+        dcx: &DiagCtx,
+        profile: BuildProfile,
+        optimization: OptimizationMode,
+    ) -> CompileResult<TargetMachine> {
+        self.target_machine_with_reloc(dcx, profile, optimization, RelocMode::PIC)
+    }
+
+    fn target_machine_with_reloc(
+        &self,
+        dcx: &DiagCtx,
+        profile: BuildProfile,
+        optimization: OptimizationMode,
+        reloc: RelocMode,
+    ) -> CompileResult<TargetMachine> {
         let triple = self.triple();
         let target = Target::from_triple(&triple).map_err(|error| {
             dcx.emit_error(
@@ -263,7 +286,7 @@ impl TargetLayout {
                 &self.cpu,
                 &self.features,
                 backend_optimization_level(profile, optimization),
-                RelocMode::Default,
+                reloc,
                 CodeModel::Default,
             )
             .ok_or_else(|| {
