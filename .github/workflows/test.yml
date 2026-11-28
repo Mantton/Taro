@@ -1,0 +1,66 @@
+# The development checks for every pull request and every push to main: the
+# development script, Cargo, std package and language test suites, then the
+# language server's own Cargo workspace. They use the portable LLVM that
+# sdk.yml builds, from the same cache.
+#
+# Linux runs in manylinux_2_28, where that LLVM was built, so the compiler
+# links it with the same C++ runtime.
+
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: nightly-2026-07-27
+  CARGO_TERM_COLOR: always
+  # The 15 GiB budget is for development checkouts; runners hold LLVM too.
+  TARO_DISK_LIMIT_GIB: "40"
+  TARO_DISK_TARGET_GIB: "30"
+  # As in the SDK build, so no job depends on the image's zlib headers.
+  LIBZ_SYS_STATIC: "1"
+
+jobs:
+  test:
+    name: Test ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            container: ""
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: ./.github/actions/toolchain
+        with:
+          platform: ${{ matrix.platform }}
+
+      - name: Test suites
+        run: |
+          jobs=$(python3 -c 'import os; print(os.cpu_count())')
+          python3 -B development/scripts/test_all.py --jobs "$jobs" --disposable-dist
+
+      - name: Language server
+        run: cargo test --locked --manifest-path taro-lsp/Cargo.toml
+
+      - name: Disk usage
+        if: always()
+        run: df -h . || true

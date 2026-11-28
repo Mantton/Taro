@@ -1,0 +1,78 @@
+name: Taro toolchain
+description: >
+  Install the build tools and Rust, then restore the portable LLVM for this
+  platform from the cache, building and saving it on a miss. Exports
+  LLVM_PREFIX, LLVM_SYS_221_PREFIX and TARO_NM for later steps.
+
+inputs:
+  platform:
+    description: SDK platform name, such as macos-arm64 or linux-x86_64.
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install build tools (Linux)
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        # OpenSSL's Configure (built by openssl-src for libgit2) needs Perl
+        # core modules the image's minimal Perl lacks; `perl` has them all.
+        dnf install -y --quiet perl
+        /opt/python/cp312-cp312/bin/python -m pip install --quiet cmake ninja
+        echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
+        ln -sf /opt/python/cp312-cp312/bin/python /usr/local/bin/python3
+
+    - name: Install build tools (macOS)
+      if: runner.os == 'macOS'
+      shell: bash
+      run: brew install ninja
+
+    - name: Install Rust
+      shell: bash
+      run: |
+        curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+          | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component llvm-tools
+        echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+
+    # Keyed on the LLVM version and build options, not the script text, so
+    # editing build_llvm.py does not force an hour-long rebuild.
+    - name: LLVM cache key
+      id: llvm-key
+      shell: bash
+      run: echo "key=llvm-${{ inputs.platform }}-$(python3 -B development/scripts/build_llvm.py --print-cache-key)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore LLVM
+      id: llvm
+      uses: actions/cache/restore@v6
+      with:
+        path: target/sdk-llvm/${{ inputs.platform }}
+        key: ${{ steps.llvm-key.outputs.key }}
+
+    - name: Build LLVM
+      if: steps.llvm.outputs.cache-hit != 'true'
+      shell: bash
+      run: |
+        jobs=$(python3 -c 'import os; print(os.cpu_count())')
+        python3 -B development/scripts/build_llvm.py \
+          --prefix "$PWD/target/sdk-llvm/${{ inputs.platform }}" --jobs "$jobs"
+
+    # Saved right away, so a later failing step does not discard the build.
+    - name: Save LLVM
+      if: steps.llvm.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v6
+      with:
+        path: target/sdk-llvm/${{ inputs.platform }}
+        key: ${{ steps.llvm-key.outputs.key }}
+
+    - name: Export LLVM
+      shell: bash
+      run: |
+        prefix="$PWD/target/sdk-llvm/${{ inputs.platform }}"
+        echo "LLVM_PREFIX=$prefix" >> "$GITHUB_ENV"
+        echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
+        # The runtime archive holds bitcode from rustc's LLVM, which Xcode's
+        # and binutils' nm cannot read; the runtime manifest check lists
+        # symbols with the llvm-nm that matches rustc.
+        host=$(rustc -vV | sed -n 's/^host: //p')
+        echo "TARO_NM=$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-nm" >> "$GITHUB_ENV"
