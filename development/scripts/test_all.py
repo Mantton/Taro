@@ -112,6 +112,10 @@ def main() -> int:
 
     env = os.environ.copy()
     env["TARO_HOME"] = str(dist_dir)
+    # `CI` makes `taro` require a lockfile, and the smoke fixtures have none.
+    # Cargo and the child scripts keep it, so the disk guard still knows it
+    # runs on a CI runner.
+    taro_env = {key: value for key, value in env.items() if key != "CI"}
 
     stage_count = 8
     current_stage = "startup"
@@ -200,7 +204,7 @@ def main() -> int:
                     str(std_path),
                 ],
                 cwd=repo_root,
-                env=env,
+                env=taro_env,
             )
 
         current_stage = "bitcode artifact smoke"
@@ -224,8 +228,8 @@ def main() -> int:
                     "-o",
                     str(output),
                 ]
-                run_command([*command, "--no-incremental"], cwd=repo_root, env=env)
-                reused = run_command_capture(command, cwd=repo_root, env=env)
+                run_command([*command, "--no-incremental"], cwd=repo_root, env=taro_env)
+                reused = run_command_capture(command, cwd=repo_root, env=taro_env)
                 if "Reusing (metadata+bitcode)" not in reused.stderr:
                     raise RuntimeError("second bitcode build did not reuse its cached artifact")
                 bitcode = output.read_bytes()
@@ -253,7 +257,7 @@ def main() -> int:
                         str(package_output),
                     ],
                     cwd=repo_root,
-                    env=env,
+                    env=taro_env,
                 )
                 package_artifacts = list(
                     (copied_fixture / "app" / "target" / "debug" / "objects").glob(
@@ -301,18 +305,18 @@ def main() -> int:
                     str(output),
                 ]
                 cold = run_command_capture(
-                    [*command, "--no-incremental"], cwd=repo_root, env=env
+                    [*command, "--no-incremental"], cwd=repo_root, env=taro_env
                 )
                 if "Full LTO – 2 modules" not in cold.stderr:
                     raise RuntimeError("cold package build did not merge both LTO modules")
 
-                reused = run_command_capture(command, cwd=repo_root, env=env)
+                reused = run_command_capture(command, cwd=repo_root, env=taro_env)
                 if "Reusing (metadata+bitcode)" not in reused.stderr:
                     raise RuntimeError("second full-LTO build did not reuse package bitcode")
                 if "Full LTO – 2 modules" not in reused.stderr:
                     raise RuntimeError("cached package build did not rerun full LTO")
 
-                executed = run_command_capture([str(output)], cwd=repo_root, env=env)
+                executed = run_command_capture([str(output)], cwd=repo_root, env=taro_env)
                 if "PASS: cross-package closure default" not in executed.stdout:
                     raise RuntimeError("full-LTO executable produced unexpected output")
 
@@ -369,7 +373,7 @@ def main() -> int:
                     str(output),
                 ]
 
-                cold = run_command_capture(command, cwd=repo_root, env=env)
+                cold = run_command_capture(command, cwd=repo_root, env=taro_env)
                 if "Thin LTO – 2 modules, 2 objects" not in cold.stderr:
                     raise RuntimeError(
                         "cold package build did not process both ThinLTO modules"
@@ -392,7 +396,7 @@ def main() -> int:
                     )
                 cold_cache = file_snapshot(cache_dir)
 
-                reused = run_command_capture(command, cwd=repo_root, env=env)
+                reused = run_command_capture(command, cwd=repo_root, env=taro_env)
                 if "Reusing (metadata+bitcode)" not in reused.stderr:
                     raise RuntimeError("second ThinLTO build did not reuse package bitcode")
                 if "Thin LTO – 2 modules, 2 objects" not in reused.stderr:
@@ -401,7 +405,7 @@ def main() -> int:
                     raise RuntimeError("cached ThinLTO build rewrote its backend cache")
 
                 uncached = run_command_capture(
-                    [*command, "--no-incremental"], cwd=repo_root, env=env
+                    [*command, "--no-incremental"], cwd=repo_root, env=taro_env
                 )
                 if "Reusing (metadata+bitcode)" in uncached.stderr:
                     raise RuntimeError("--no-incremental reused package bitcode")
@@ -410,7 +414,7 @@ def main() -> int:
                 if file_snapshot(cache_dir) != cold_cache:
                     raise RuntimeError("--no-incremental modified the ThinLTO cache")
 
-                executed = run_command_capture([str(output)], cwd=repo_root, env=env)
+                executed = run_command_capture([str(output)], cwd=repo_root, env=taro_env)
                 if "PASS: cross-package closure default" not in executed.stdout:
                     raise RuntimeError("ThinLTO executable produced unexpected output")
 
@@ -450,7 +454,7 @@ def main() -> int:
             run_command(
                 [str(taro_bin), "test", "std", "--std-path", "std"],
                 cwd=repo_root,
-                env=env,
+                env=taro_env,
             )
 
         current_stage = "language tests"
