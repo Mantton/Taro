@@ -67,6 +67,14 @@ fn build_llvm_shim() -> String {
         .define("__STDC_FORMAT_MACROS", None)
         .define("__STDC_LIMIT_MACROS", None)
         .file("native/llvm_shims.cpp");
+    // Match LLVM's RTTI setting. The shim's use of llvm::Error emits vtables
+    // for LLVM's error classes; with RTTI those refer to typeinfo symbols
+    // that an LLVM built without it (the default, and the SDK's) lacks,
+    // which fails to link wherever the reference survives optimization.
+    let has_rtti = command_output(&llvm_config, &["--has-rtti"]).expect("LLVM RTTI setting");
+    if has_rtti.eq_ignore_ascii_case("no") {
+        build.flag("-fno-rtti");
+    }
     build.compile("taro_llvm_shims");
     link_ffi_if_llvm_uses_it(&llvm_config);
     llvm_version
