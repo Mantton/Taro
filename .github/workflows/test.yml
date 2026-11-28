@@ -46,6 +46,12 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
+      # Development builds link git2 against the system OpenSSL, as on a
+      # contributor's machine; only the SDK build vendors it.
+      - name: Install OpenSSL headers (Linux)
+        if: runner.os == 'Linux'
+        run: dnf install -y --quiet openssl-devel
+
       - uses: ./.github/actions/toolchain
         with:
           platform: ${{ matrix.platform }}
