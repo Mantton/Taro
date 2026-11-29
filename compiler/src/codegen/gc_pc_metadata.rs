@@ -3,7 +3,7 @@
 //! LLVM's experimental stack-map encoding stops at [`super::gc_stack_maps`].
 //! This module owns the stable Taro ABI registered by a global constructor.
 
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, ffi::CStr, path::Path};
 
 use inkwell::{
     AddressSpace,
@@ -11,7 +11,7 @@ use inkwell::{
     module::{Linkage, Module},
     targets::{FileType, TargetMachine},
     types::StructType,
-    values::{BasicValue, GlobalValue, IntValue, PointerValue, StructValue},
+    values::{AsValueRef, BasicValue, GlobalValue, IntValue, PointerValue, StructValue},
 };
 
 use super::gc_stack_maps::{GcLayoutNode, PC_METADATA_SCHEMA_VERSION, StackMapSiteKind};
@@ -123,6 +123,8 @@ struct ObjectBuilder<'ctx> {
     context: &'ctx Context,
     module: Module<'ctx>,
     module_global: GlobalValue<'ctx>,
+    /// The one section that holds every table on ELF targets; see `new`.
+    section: Option<&'static CStr>,
     types: AbiTypes<'ctx>,
     strings: BTreeMap<String, PointerValue<'ctx>>,
     nodes: BTreeMap<Vec<GcLayoutNode>, PointerValue<'ctx>>,
@@ -210,12 +212,29 @@ impl<'ctx> ObjectBuilder<'ctx> {
             function,
             module: module_ty,
         };
+        // Offsets are `target - header`. ELF can encode those only against a
+        // symbol in the section being written, but LLVM picks each global's
+        // section from its relocations: everything lands in `.rodata` without
+        // PIC, while PIC separates records that point at exported functions
+        // (`.data.rel.ro`) from the header (`.data.rel.ro.local`). One section
+        // keeps every offset representable. Its globals are not marked
+        // constant: LLVM gives constants with and without load-time
+        // relocations different flags, and so different sections even under
+        // one name. The `.data.rel.ro` prefix still puts the tables in RELRO,
+        // read-only once relocated; the runtime never writes them.
+        // Mach-O's subtractor relocations span sections, so it keeps LLVM's.
+        let triple = module.get_triple();
+        let triple = triple.as_str().to_string_lossy();
+        let section = (!(triple.contains("apple") || triple.contains("darwin")))
+            .then_some(c".data.rel.ro.taro_pc_metadata");
         let module_global = module.add_global(types.module, None, "__taro_pc_metadata_module");
         module_global.set_linkage(Linkage::Internal);
+        place_in_section(module_global, section);
         Self {
             context,
             module,
             module_global,
+            section,
             types,
             strings: BTreeMap::new(),
             nodes: BTreeMap::new(),
@@ -254,9 +273,10 @@ impl<'ctx> ObjectBuilder<'ctx> {
         let name = self.name(kind);
         let global = self.module.add_global(ty, None, &name);
         global.set_initializer(initializer);
-        global.set_constant(true);
+        global.set_constant(self.section.is_none());
         global.set_linkage(Linkage::Private);
         global.set_unnamed_addr(true);
+        place_in_section(global, self.section);
         global.as_pointer_value()
     }
 
@@ -504,7 +524,7 @@ impl<'ctx> ObjectBuilder<'ctx> {
             reserved.into(),
         ]);
         self.module_global.set_initializer(&initializer);
-        self.module_global.set_constant(true);
+        self.module_global.set_constant(self.section.is_none());
 
         let ptr = self.context.ptr_type(AddressSpace::default());
         let register = self.module.add_function(
@@ -576,6 +596,15 @@ pub(crate) fn emit_object(
         })
 }
 
+/// inkwell's `set_section` turns a name without a comma into a Mach-O
+/// `segment,section` pair whenever the compiler itself runs on macOS, whatever
+/// the target, so ELF names are set through LLVM directly.
+fn place_in_section(global: GlobalValue<'_>, section: Option<&CStr>) {
+    if let Some(section) = section {
+        unsafe { llvm_sys::core::LLVMSetSection(global.as_value_ref(), section.as_ptr()) }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::{AbiTypes, PcArchitecture};
@@ -617,5 +646,59 @@ mod tests {
             PcArchitecture::AArch64
         );
         assert!(PcArchitecture::from_target_triple("wasm32-unknown-unknown").is_err());
+    }
+
+    /// ELF encodes `target - header` only against a symbol in the section
+    /// being written, so the table must not be split across data sections.
+    /// Position-independent code splits it by default: records that point at
+    /// exported functions go to `.data.rel.ro`, the header to `.data.rel.ro.local`.
+    #[test]
+    fn position_independent_elf_objects_keep_every_offset_representable() {
+        use super::{PcFunction, PcMetadata, PcRecord, PcSafepointSelector, emit_object};
+        use crate::codegen::gc_stack_maps::{PC_METADATA_SCHEMA_VERSION, StackMapSiteKind};
+        use inkwell::OptimizationLevel;
+        use inkwell::targets::{
+            CodeModel, InitializationConfig, RelocMode, Target, TargetTriple,
+        };
+
+        Target::initialize_all(&InitializationConfig::default());
+        let triple = TargetTriple::create("x86_64-unknown-linux-gnu");
+        let target = Target::from_triple(&triple).expect("x86_64 target");
+        let metadata = PcMetadata {
+            version: PC_METADATA_SCHEMA_VERSION,
+            architecture: PcArchitecture::X86_64,
+            pointer_bytes: 8,
+            functions: vec![PcFunction {
+                symbol: "taro_pc_metadata_fixture".to_owned(),
+                stack_size: 16,
+                code_size: 4,
+                records: vec![PcRecord {
+                    kind: StackMapSiteKind::Call,
+                    selector: PcSafepointSelector {
+                        dwarf_register: 7,
+                        frame_offset: 0,
+                        value: 0,
+                    },
+                    roots: vec![],
+                    logical_frames: vec![],
+                }],
+            }],
+        };
+        let directory = crate::test_support::TempDir::new("pc-metadata-elf");
+        for (name, reloc) in [("static", RelocMode::Static), ("pic", RelocMode::PIC)] {
+            let machine = target
+                .create_target_machine(
+                    &triple,
+                    "x86-64",
+                    "",
+                    OptimizationLevel::None,
+                    reloc,
+                    CodeModel::Default,
+                )
+                .expect("x86_64 target machine");
+            let output = directory.join(format!("{name}.o"));
+            emit_object(&metadata, &machine, &output).unwrap();
+            assert!(std::fs::metadata(&output).unwrap().len() > 0, "{name} object");
+        }
     }
 }
