@@ -1479,9 +1479,37 @@ void fixture_gc_noop(void) {}
         "GC source link: {}",
         String::from_utf8_lossy(&linked.stderr)
     );
-    inkwell::support::load_library_permanently(&library).unwrap();
-    let address =
-        inkwell::support::search_for_address_of_symbol(&name).expect("source GC entry symbol");
+    // Load through the platform loader directly: LLVM's wrapper drops the
+    // loader's message, and its process-wide symbol search could resolve a
+    // same-named entry from an earlier fixture library.
+    unsafe extern "C" {
+        fn dlopen(path: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut std::ffi::c_void;
+        fn dlsym(
+            handle: *mut std::ffi::c_void,
+            symbol: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void;
+        fn dlerror() -> *const std::ffi::c_char;
+    }
+    const RTLD_NOW: std::ffi::c_int = 2;
+    let loader_error = || unsafe {
+        let message = dlerror();
+        if message.is_null() {
+            String::from("unknown loader error")
+        } else {
+            std::ffi::CStr::from_ptr(message).to_string_lossy().into_owned()
+        }
+    };
+    let path = std::ffi::CString::new(library.as_os_str().as_encoded_bytes()).unwrap();
+    let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
+    assert!(
+        !handle.is_null(),
+        "load GC source library {}: {}",
+        library.display(),
+        loader_error()
+    );
+    let symbol = std::ffi::CString::new(name.as_str()).unwrap();
+    let address = unsafe { dlsym(handle, symbol.as_ptr()) };
+    assert!(!address.is_null(), "source GC entry symbol: {}", loader_error());
     let run: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(address) };
     unsafe { run() }
 }

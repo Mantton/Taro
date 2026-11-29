@@ -8,7 +8,7 @@ use std::{
         mpsc::{self, Receiver},
     },
     thread,
-    time::{Duration, Instant},
+    time::Duration,
 };
 
 use lsp_server::{Message, Notification, Request, Response};
@@ -157,31 +157,10 @@ impl Session<Message> {
     }
 
     fn response(&self, id: i32) -> Value {
-        self.response_result(id).unwrap()
-    }
-
-    fn response_result(&self, id: i32) -> Result<Value, lsp_server::ResponseError> {
         loop {
             if let Message::Response(response) = self.next() {
                 assert_eq!(response.id, id.into());
-                return response.response_result;
-            }
-        }
-    }
-
-    /// Sends a request again while the server cancels it because the analysis
-    /// is not ready. The first query inside SDK sources waits for a source
-    /// check of all of std, which a debug build can take longer to finish
-    /// than the server's 30-second query deadline.
-    fn ready_response(&mut self, id: i32, method: &str, params: Value) -> Value {
-        let deadline = Instant::now() + Duration::from_secs(600);
-        loop {
-            self.request(id, method, params.clone());
-            match self.response_result(id) {
-                Err(error)
-                    if error.code == lsp_server::ErrorCode::ServerCancelled as i32
-                        && Instant::now() < deadline => {}
-                result => return result.unwrap(),
+                return response.response_result.unwrap();
             }
         }
     }
@@ -970,13 +949,13 @@ fn definitions_continue_inside_sdk_sources() {
     assert_eq!(server.response(2)["uri"], entry.as_str());
 
     server.open(entry.as_str(), entry_text);
-    let target = server.ready_response(
+    server.request(
         3,
         "textDocument/definition",
         at(entry.as_str(), entry_text, "sdkTarget"),
     );
     assert_eq!(
-        target,
+        server.response(3),
         json!({"uri": sibling.as_str(), "range": {
             "start": {"line": 0, "character": 12}, "end": {"line": 0, "character": 21}
         }})
