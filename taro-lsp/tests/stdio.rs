@@ -922,7 +922,10 @@ fn definitions_continue_inside_sdk_sources() {
     command
         .arg("--sdk")
         .arg(&sdk)
-        .env("TARO_LSP_CACHE_DIR", root.join("cache"));
+        .env("TARO_LSP_CACHE_DIR", root.join("cache"))
+        // A debug-build server can take longer than the default deadline to
+        // check std from source, more so on a loaded CI runner.
+        .env("TARO_LSP_ANALYSIS_TIMEOUT_SECS", "600");
     let mut server = Session::spawn(&mut command, Message::read);
     server.request(
         1,
