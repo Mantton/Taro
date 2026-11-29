@@ -85,7 +85,9 @@ impl<T: Send + 'static> Session<T> {
     #[track_caller]
     fn next(&self) -> T {
         self.replies
-            .recv_timeout(Duration::from_secs(40))
+            // A cold debug-build check of std from source can take minutes on
+            // a loaded CI runner; this only has to catch a hung server.
+            .recv_timeout(Duration::from_secs(600))
             .expect("response from language server")
     }
 }
@@ -925,7 +927,7 @@ fn definitions_continue_inside_sdk_sources() {
         .env("TARO_LSP_CACHE_DIR", root.join("cache"))
         // A debug-build server can take longer than the default deadline to
         // check std from source, more so on a loaded CI runner.
-        .env("TARO_LSP_ANALYSIS_TIMEOUT_SECS", "600");
+        .env("TARO_LSP_ANALYSIS_TIMEOUT_SECS", "540");
     let mut server = Session::spawn(&mut command, Message::read);
     server.request(
         1,
