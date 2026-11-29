@@ -1471,7 +1471,11 @@ void fixture_gc_noop(void) {}
             "CoreFoundation",
         ]);
     } else {
-        linker.args(["-ldl", "-lpthread", "-lm"]);
+        // Taro emits GC metadata offsets to its functions as 64-bit
+        // PC-relative words. Executables resolve them at link time, but in a
+        // shared library default-visibility functions stay preemptible and
+        // glibc's loader rejects the resulting dynamic R_X86_64_PC64.
+        linker.args(["-Wl,-Bsymbolic", "-ldl", "-lpthread", "-lm"]);
     }
     let linked = linker.output().unwrap();
     assert!(
