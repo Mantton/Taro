@@ -1455,6 +1455,9 @@ void fixture_gc_noop(void) {}
     }
     linker
         .arg(&shim)
+        // The C fixture joins a shared library; Linux compilers may default
+        // to position-dependent code.
+        .arg("-fPIC")
         .arg("-funwind-tables")
         .arg(&runtime)
         .arg("-o")
