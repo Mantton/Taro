@@ -2,7 +2,8 @@ name: Taro toolchain
 description: >
   Install the build tools and Rust, then restore the portable LLVM for this
   platform from the cache, building and saving it on a miss. Exports
-  LLVM_PREFIX, LLVM_SYS_221_PREFIX and TARO_NM for later steps.
+  LLVM_PREFIX, LLVM_SYS_221_PREFIX and TARO_NM for later steps; LLVM_PREFIX
+  is outside target/, so rust-cache cannot clean it away.
 
 inputs:
   platform:
@@ -65,10 +66,17 @@ runs:
         path: target/sdk-llvm/${{ inputs.platform }}
         key: ${{ steps.llvm-key.outputs.key }}
 
+    # The cache lives under target/ (its path is part of the cache's
+    # identity), but rust-cache deletes every file there that is not a Cargo
+    # build output when it restores a partial match, such as after a
+    # Cargo.lock change. Move LLVM out of target/ before that can happen.
     - name: Export LLVM
       shell: bash
       run: |
-        prefix="$PWD/target/sdk-llvm/${{ inputs.platform }}"
+        prefix="$RUNNER_TEMP/taro-llvm/${{ inputs.platform }}"
+        rm -rf "$prefix"
+        mkdir -p "$(dirname "$prefix")"
+        mv "$PWD/target/sdk-llvm/${{ inputs.platform }}" "$prefix"
         echo "LLVM_PREFIX=$prefix" >> "$GITHUB_ENV"
         echo "LLVM_SYS_221_PREFIX=$prefix" >> "$GITHUB_ENV"
         # The runtime archive holds bitcode from rustc's LLVM, which Xcode's
