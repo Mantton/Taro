@@ -253,6 +253,8 @@ pub fn sync_package(
     // `yank/<tag>` yanks the version indexed from exactly `<tag>`. Only the
     // name counts: whatever it points at, a present yank tag is a yank.
     let mut yanks: Vec<&str> = Vec::new();
+    // Versions whose tags cannot be released as they stand.
+    let mut unusable = Vec::new();
     for (tag, commit) in tags {
         if let Some(released) = tag.strip_prefix("yank/") {
             yanks.push(released);
@@ -268,6 +270,7 @@ pub fn sync_package(
             messages.push(format!(
                 "`{tag}` is not indexed: release tags cannot have build metadata"
             ));
+            unusable.push(version);
             continue;
         }
         by_version
@@ -276,8 +279,6 @@ pub fn sync_package(
             .push((tag.clone(), *commit));
     }
     let mut releases = Vec::new();
-    // Versions whose tags cannot be released as they stand.
-    let mut unusable = Vec::new();
     for (version, mut tags) in by_version {
         tags.sort();
         if let Some((tag, _)) = tags.iter().find(|(_, commit)| commit.is_none()) {
@@ -353,6 +354,7 @@ pub fn sync_package(
                 "`{}` is not indexed: the index maintainers blocked version {}",
                 release.tag, release.version
             ));
+            unusable.push(release.version.clone());
             continue;
         }
         new.push(release);
@@ -1668,7 +1670,9 @@ mod tests {
         assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
         assert!(mentions(&report, "blocked version 1.1.0"), "{report:?}");
         assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
-        assert_eq!(fixture.sync().outcome, Outcome::NoOp);
+        // The blocked v1.1.0 tag is still there, so the request is refused.
+        assert_eq!(fixture.sync().outcome, Outcome::Rejected);
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
 
         std::fs::write(&blocked, format!("{PACKAGE}\n")).unwrap();
         let frozen = fixture.sync();
@@ -2028,8 +2032,13 @@ mod tests {
         let other = fixture.release("2.0.0", &manifest(PACKAGE, "2.0.0", ""));
         let split = sync(&[("v1.0.0", Some(commit)), ("v2.0.0", Some(commit)), ("2.0.0", Some(other))]);
         assert_eq!(split.outcome, Outcome::Rejected, "{split:?}");
+        let build = sync(&[("v1.0.0", Some(commit)), ("v2.0.0+build", Some(other))]);
+        assert_eq!(build.outcome, Outcome::Rejected, "{build:?}");
+        std::fs::write(fixture.index.join("blocked.txt"), format!("{PACKAGE} 2.0.0\n")).unwrap();
+        let blocked = sync(&[("v1.0.0", Some(commit)), ("v2.0.0", Some(other))]);
+        assert_eq!(blocked.outcome, Outcome::Rejected, "{blocked:?}");
         // The same problems on an indexed version change nothing.
-        let indexed = sync(&[("v1.0.0", Some(commit)), ("1.0.0", None)]);
+        let indexed = sync(&[("v1.0.0", Some(commit)), ("1.0.0", None), ("v1.0.0+b", Some(other))]);
         assert_eq!(indexed.outcome, Outcome::NoOp, "{indexed:?}");
     }
 }
