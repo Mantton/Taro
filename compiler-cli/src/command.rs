@@ -13,6 +13,7 @@ mod fix;
 mod fmt;
 mod incremental;
 mod new;
+mod publish;
 mod run;
 mod runtime_artifact;
 mod std_attached;
@@ -67,6 +68,7 @@ pub fn handle(arguments: Cli) -> CommandResult {
         CliCommand::Fix(arguments) => return fix::run(arguments),
         CliCommand::Fmt(arguments) => return fmt::run(arguments),
         CliCommand::New(arguments) => new::run(arguments)?,
+        CliCommand::Publish(arguments) => publish::run(arguments)?,
         CliCommand::Run(arguments) => return run::run(arguments),
         CliCommand::RuntimeManifest(arguments) => {
             match runtime_artifact::write_manifest(&arguments.archive, arguments.target.as_deref())

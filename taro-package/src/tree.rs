@@ -55,7 +55,7 @@ fn collect(
     for item in tree.iter() {
         let name = item
             .name()
-            .ok_or_else(|| format!("a path in '{prefix}' is not valid UTF-8"))?;
+            .map_err(|_| format!("a path in '{prefix}' is not valid UTF-8"))?;
         let path = if prefix.is_empty() {
             name.to_string()
         } else {

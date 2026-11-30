@@ -45,6 +45,8 @@ pub enum CliCommand {
     Test(TestArgs),
     Bench(BenchArgs),
     New(NewArgs),
+    /// Ask the package index to index this package's release.
+    Publish(PublishArgs),
     #[command(hide = true)]
     RuntimeManifest(RuntimeManifestArgs),
     /// Package index tools, shared with the index's sync bot.
@@ -267,6 +269,14 @@ impl FromStr for BenchDuration {
         }
         Ok(Self(rounded as u64))
     }
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct PublishArgs {
+    /// Skip the release checks and only request a sync, for example after
+    /// pushing or deleting a `yank/<tag>` tag.
+    #[arg(long)]
+    pub sync: bool,
 }
 
 #[derive(Args, Clone, Debug)]

@@ -2,8 +2,11 @@
 //! fetching single commits. Package sources are installed from Git objects by
 //! [`crate::package::tree`], never checked out.
 
-use crate::package::{lockfile::store_key, tree, utils::cache_home};
-use compiler::constants::PACKAGE_STORE;
+use crate::tree;
+use compiler::{
+    constants::PACKAGE_STORE,
+    package::{lockfile::store_key, utils::cache_home},
+};
 use git2::{Direction, Oid, Repository};
 use std::{collections::BTreeMap, path::Path};
 
@@ -132,7 +135,7 @@ pub fn list_remote(store: &Repository, url: &str) -> Result<RemoteRefs, String> 
     refs.default_branch = connection
         .default_branch()
         .ok()
-        .and_then(|name| name.as_str().map(str::to_string))
+        .and_then(|name| name.as_str().ok().map(str::to_string))
         .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_string));
     Ok(refs)
 }
@@ -194,9 +197,24 @@ pub fn fetch(
     refspec: &str,
     shallow: bool,
 ) -> Result<(), git2::Error> {
+    fetch_limited(store, url, refspec, shallow, None)
+}
+
+/// [`fetch`], aborting once more than `max_bytes` have been received.
+pub fn fetch_limited(
+    store: &Repository,
+    url: &str,
+    refspec: &str,
+    shallow: bool,
+    max_bytes: Option<usize>,
+) -> Result<(), git2::Error> {
     let mut remote = store.remote_anonymous(url)?;
     let mut options = git2::FetchOptions::new();
-    options.remote_callbacks(remote_callbacks());
+    let mut callbacks = remote_callbacks();
+    if let Some(max_bytes) = max_bytes {
+        callbacks.transfer_progress(move |progress| progress.received_bytes() <= max_bytes);
+    }
+    options.remote_callbacks(callbacks);
     options.download_tags(git2::AutotagOption::None);
     if shallow && !is_local(url) {
         options.depth(1);
@@ -324,6 +342,18 @@ mod tests {
         let parents: Vec<_> = parents.iter().collect();
         repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &parents)
             .unwrap()
+    }
+
+    #[test]
+    fn empty_remotes_list_no_refs() {
+        // git2 0.20 built a slice from the null pointer libgit2 returns for
+        // a remote with no refs, which aborts debug builds.
+        let workspace = TempDir::new("empty-remote");
+        let remote = workspace.join("remote.git");
+        Repository::init_bare(&remote).expect("remote");
+        let store = Repository::init_bare(workspace.join("store")).expect("store");
+        let refs = list_remote(&store, remote.to_str().unwrap()).expect("list");
+        assert!(refs.tags.is_empty() && refs.branches.is_empty());
     }
 
     #[test]

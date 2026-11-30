@@ -115,8 +115,35 @@ index URL.
   warns when its local copy says a locked version was yanked, and still builds
   it; `--update-lock` moves to a published version.
 
-Publishing is not open yet; until it is, the index is empty and every package
-resolves through Git.
+### Publishing
+
+Public `github.com` packages are published from their own repository. The
+package must be at the repository root, and its name must be the repository's
+`github.com/<owner>/<repo>`, in lowercase.
+
+1. Set `version` in `package.toml`, commit, and tag that commit with the
+   version: `git tag v1.2.0` (or `1.2.0`).
+2. Push the tag: `git push origin v1.2.0`.
+3. Run `taro publish` in the package root. It checks the release the way the
+   index will, then opens a sync issue on the index repository with the GitHub
+   CLI (`gh`), or prints a link that opens one.
+
+The index's sync bot reads the repository's tags, validates each new release
+and appends it, then closes the issue with the result. It checks that:
+
+- the manifest's `name` and `version` match the package and its tag;
+- every dependency is a plain version requirement on an indexed package with
+  a published version that satisfies it;
+- the tree has no symlinks, submodules, `.git` paths or case collisions.
+
+Pushing a tag is the only authority needed. The index records the
+repository's GitHub ID on first publish; if the repository is later renamed or
+replaced, the package is frozen until a maintainer repairs it. Published
+versions never change, even if their tag is moved.
+
+To yank a version, push a tag `yank/v1.2.0` and run `taro publish --sync`.
+Clients stop selecting it but keep building lockfiles that use it. Deleting the
+tag and syncing again unyanks it.
 
 ### The Cache
 
