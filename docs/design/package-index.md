@@ -4,7 +4,10 @@ This document specifies how Taro packages are named, published, yanked, resolved
 the package index exists. It replaces the clone-every-dependency model described in
 [`docs/packages.md`](../packages.md) for public packages, and keeps direct Git for everything else.
 
-Status: approved design. Phases 1 and 2 (section 12) are implemented; phase 3 is not.
+Status: approved design. Phases 1 and 2 (section 12) are implemented; phase 3 is not. Phase 2 reads an
+indexed release's dependency edges from its fetched manifest, verified against the index line, rather
+than from the index alone (section 7); this selects the same releases without backtracking, and moving
+the edges to the index so displaced candidates are never fetched is a follow-up.
 
 ## 1. Goals and Constraints
 

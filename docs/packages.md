@@ -97,19 +97,22 @@ index URL.
 
 - A fresh resolution (no lock entry, or `--update-lock`) refreshes the copy
   first. Only fast-forwards are accepted, so a rewritten index history is
-  refused. If the index cannot be refreshed, `github.com` packages fail to
-  resolve instead of falling back to Git. Packages on other hosts never need
-  the index.
+  refused; an index that is behind the local copy leaves the copy as it is. If
+  the index cannot be refreshed or read, `github.com` packages fail to resolve
+  instead of falling back to Git. Packages on other hosts never need the
+  index.
 - A semantic-version request for an indexed package selects the highest
   matching version that is not yanked. Its release tag must still point at the
-  published commit, and the fetched tree hash and manifest dependencies must
-  match the index. A `tag`, `branch` or `commit` request for the same package
-  must select that same commit.
+  published commit, and the fetched tree hash, manifest version and manifest
+  dependencies must match the index. A `tag`, `branch` or `commit` request for
+  the same package fixes the commit first, and the version is chosen among the
+  releases published from it.
 - A `github.com` package the index does not list resolves through Git, as
   above.
-- Locked builds never read or refresh the index. Lock entries record
-  `source_type = "index"` for releases resolved through it. A locked build
-  warns when the local copy says a locked version was yanked, and still builds
+- Locked builds never refresh the index or need it; under `--locked` a
+  missing lock entry is an error before anything is fetched. Lock entries
+  record `source_type = "index"` for releases resolved through it. A build
+  warns when its local copy says a locked version was yanked, and still builds
   it; `--update-lock` moves to a published version.
 
 Publishing is not open yet; until it is, the index is empty and every package
