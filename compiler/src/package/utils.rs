@@ -33,7 +33,6 @@ pub fn normalize_module_path(input: &str) -> Result<String, String> {
     let (host, rest) = s
         .split_once('/')
         .ok_or_else(|| "module path must be host/owner/repo".to_string())?;
-    let host = host.to_ascii_lowercase();
 
     let mut parts: Vec<&str> = rest.split('/').collect();
     if parts.len() != 2 {
@@ -59,7 +58,16 @@ pub fn normalize_module_path(input: &str) -> Result<String, String> {
         }
     }
 
-    Ok(format!("{host}/{}", parts.join("/")))
+    let path = format!("{host}/{}", parts.join("/"));
+    if path.chars().any(|c| c.is_ascii_uppercase()) {
+        // Names are locations, and hosts like GitHub ignore case, so a name
+        // written two ways would be two packages for the same repository.
+        return Err(format!(
+            "package names are lowercase; write `{}`",
+            path.to_ascii_lowercase()
+        ));
+    }
+    Ok(path)
 }
 
 pub fn derive_git_url(module_path: &str) -> Option<EcoString> {
@@ -84,13 +92,6 @@ pub fn derive_git_url(module_path: &str) -> Option<EcoString> {
         )
         .into(),
     )
-}
-
-pub fn canonicalize_git_url(input: &str) -> Result<String, String> {
-    let module_path = normalize_module_path(input)?;
-    derive_git_url(&module_path)
-        .map(|url| url.to_string())
-        .ok_or_else(|| format!("cannot canonicalize git url '{}'", input))
 }
 
 pub fn infer_language_home_from_executable(exe_path: &Path) -> Option<PathBuf> {
@@ -204,7 +205,7 @@ pub fn get_package_name(input: &str) -> Result<EcoString, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_home_from, canonicalize_git_url, infer_language_home_from_executable};
+    use super::{cache_home_from, derive_git_url, infer_language_home_from_executable};
     use std::{ffi::OsString, path::PathBuf};
 
     fn variables(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {
@@ -253,14 +254,11 @@ mod tests {
     use std::fs::create_dir_all;
 
     #[test]
-    fn canonicalizes_equivalent_git_urls() {
-        let https = canonicalize_git_url("https://github.com/Org/Repo.git").expect("https");
-        let ssh = canonicalize_git_url("git@github.com:Org/Repo.git").expect("ssh");
-        let raw = canonicalize_git_url("github.com/Org/Repo").expect("raw");
-
-        assert_eq!(https, "https://github.com/Org/Repo.git");
-        assert_eq!(ssh, https);
-        assert_eq!(raw, https);
+    fn names_imply_an_https_url() {
+        assert_eq!(
+            derive_git_url("github.com/acme/http").as_deref(),
+            Some("https://github.com/acme/http.git")
+        );
     }
 
     #[test]

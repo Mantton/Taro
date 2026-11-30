@@ -1,4 +1,4 @@
-use super::utils::{derive_git_url, get_package_name, normalize_module_path};
+use super::utils::{get_package_name, normalize_module_path};
 use crate::compile::{config::PackageKind, source::SourceProvider};
 use ecow::EcoString;
 use rustc_hash::FxHashMap;
@@ -29,6 +29,10 @@ impl Manifest {
 #[derive(Deserialize, Debug, Clone)]
 pub struct Metadata {
     pub name: EcoString,
+    /// The release this source is, matching its tag. Optional until the
+    /// package is published.
+    #[serde(default)]
+    pub version: Option<semver::Version>,
     #[serde(default)]
     pub kind: PackageKind,
     #[serde(default)]
@@ -82,8 +86,15 @@ impl RefSpec {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum SourceSpec {
-    Path { abs: PathBuf },
-    Git { url: EcoString, refspec: RefSpec },
+    Path {
+        abs: PathBuf,
+    },
+    Git {
+        /// Where to fetch from instead of the URL the name implies. Only the
+        /// root manifest may set it; it never changes which commit is chosen.
+        transport: Option<EcoString>,
+        refspec: RefSpec,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -101,18 +112,13 @@ impl ManifestDependency {
     ) -> Result<(EcoString, UnresolvedDependency), String> {
         let package = EcoString::from(normalize_module_path(package)?);
         let (source, alias) = match self {
-            ManifestDependency::Simple(version_req) => {
-                let url = derive_git_url(&package).ok_or_else(|| {
-                    format!("cannot derive git URL for `{package}`; add `git = \"...\"`")
-                })?;
-                (
-                    SourceSpec::Git {
-                        url,
-                        refspec: RefSpec::Version(version_req.clone()),
-                    },
-                    None,
-                )
-            }
+            ManifestDependency::Simple(version_req) => (
+                SourceSpec::Git {
+                    transport: None,
+                    refspec: RefSpec::Version(version_req.clone()),
+                },
+                None,
+            ),
             ManifestDependency::Detailed {
                 version,
                 tag,
@@ -159,15 +165,18 @@ impl ManifestDependency {
                         .map_err(|e| format!("failed to canonicalize {}: {e}", path.display()))?;
                     (SourceSpec::Path { abs }, alias.clone())
                 } else {
-                    let url = if let Some(u) = git.clone() {
-                        u
-                    } else {
-                        derive_git_url(&package).ok_or_else(|| {
-                            format!("cannot derive git URL for `{package}`; add `git = \"...\"`")
-                        })?
-                    };
+                    let transport = git.as_ref().map(|url| EcoString::from(url.trim()));
+                    if transport.as_ref().is_some_and(|url| url.is_empty()) {
+                        return Err(format!("`git` is empty for `{package}`"));
+                    }
                     let refspec = if let Some(c) = commit.clone() {
-                        RefSpec::Commit(c)
+                        let c = c.trim().to_ascii_lowercase();
+                        if c.len() != 40 || !c.chars().all(|c| c.is_ascii_hexdigit()) {
+                            return Err(format!(
+                                "`commit` for `{package}` must be a full 40-character SHA"
+                            ));
+                        }
+                        RefSpec::Commit(c.into())
                     } else if let Some(t) = tag.clone() {
                         RefSpec::Tag(t)
                     } else if let Some(b) = branch.clone() {
@@ -177,7 +186,7 @@ impl ManifestDependency {
                     } else {
                         RefSpec::DefaultBranch
                     };
-                    (SourceSpec::Git { url, refspec }, alias.clone())
+                    (SourceSpec::Git { transport, refspec }, alias.clone())
                 }
             }
         };
@@ -200,6 +209,7 @@ impl ManifestDependency {
 #[derive(Debug, Clone)]
 pub struct NormalizedManifest {
     pub path: PackageIdentifier,
+    pub version: Option<semver::Version>,
     pub dependencies: FxHashMap<EcoString, UnresolvedDependency>,
     pub kind: PackageKind,
     pub no_std_prelude: bool,
@@ -245,6 +255,7 @@ impl Manifest {
         if errs.is_empty() {
             Ok(NormalizedManifest {
                 path: PackageIdentifier(name.into()),
+                version: self.package.version.clone(),
                 dependencies: out,
                 kind: self.package.kind,
                 no_std_prelude: self.package.no_std_prelude,
@@ -276,6 +287,39 @@ mod tests {
         .expect_err("extra package path should fail");
 
         assert!(err.contains("host/owner/repo"));
+    }
+
+    #[test]
+    fn package_names_are_lowercase() {
+        let err = normalize_manifest(
+            "[package]\nname = \"github.com/Acme/Http\"\nkind = \"library\"\n",
+        )
+        .expect_err("mixed-case names should fail");
+        assert!(err.contains("`github.com/acme/http`"), "{err}");
+
+        let err = normalize_manifest(
+            "[package]\nname = \"github.com/acme/root\"\nkind = \"library\"\n\n[require]\n\"github.com/Acme/Dep\" = \"^1.0\"\n",
+        )
+        .expect_err("mixed-case dependencies should fail");
+        assert!(err.contains("`github.com/acme/dep`"), "{err}");
+    }
+
+    #[test]
+    fn manifests_record_their_version() {
+        let manifest = normalize_manifest(
+            "[package]\nname = \"github.com/acme/root\"\nversion = \"1.2.0\"\nkind = \"library\"\n",
+        )
+        .expect("manifest");
+        assert_eq!(manifest.version, Some(semver::Version::new(1, 2, 0)));
+    }
+
+    #[test]
+    fn commit_selectors_are_full_shas() {
+        let err = normalize_manifest(
+            "[package]\nname = \"github.com/acme/root\"\nkind = \"library\"\n\n[require]\n\"github.com/acme/dep\" = { commit = \"0123abc\" }\n",
+        )
+        .expect_err("short SHAs should fail");
+        assert!(err.contains("full 40-character SHA"), "{err}");
     }
 
     #[test]

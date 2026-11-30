@@ -4,7 +4,7 @@ This document specifies how Taro packages are named, published, yanked, resolved
 the package index exists. It replaces the clone-every-dependency model described in
 [`docs/packages.md`](../packages.md) for public packages, and keeps direct Git for everything else.
 
-Status: approved design, not yet implemented. Section 12 gives the build order.
+Status: approved design. Phase 1 (section 12) is implemented; phases 2 and 3 are not.
 
 ## 1. Goals and Constraints
 

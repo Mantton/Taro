@@ -21,11 +21,7 @@ impl ResolvedPackage {
     pub fn path(&self) -> Result<PathBuf, String> {
         match &self.source {
             ResolvedSource::Path { abs } => Ok(abs.clone()),
-            ResolvedSource::Git { revision, .. } => {
-                let name = self.package.0.clone();
-                let path = format!("{name}-{revision}");
-                Ok(cache_home()?.join(PACKAGE_SOURCE).join(&path))
-            }
+            ResolvedSource::Git { revision, .. } => installed_path(&self.package.0, *revision),
         }
     }
 
@@ -48,24 +44,26 @@ impl ResolvedPackage {
     }
 }
 
+/// Where the installed sources of `package` at `revision` live.
+pub fn installed_path(package: &str, revision: git2::Oid) -> Result<PathBuf, String> {
+    Ok(cache_home()?
+        .join(PACKAGE_SOURCE)
+        .join(format!("{package}-{revision}")))
+}
+
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub enum ResolvedSource {
     Path {
         abs: PathBuf,
     },
     Git {
+        /// The URL the revision is fetched from.
         url: EcoString,
         revision: git2::Oid,
-        selector: Selector,
+        /// The tag the revision was selected through, if any.
+        tag: Option<EcoString>,
         requests: Vec<EcoString>,
     },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub enum Selector {
-    Tag(EcoString),
-    Branch(EcoString),
-    Commit(git2::Oid),
 }
 
 pub type DependencyGraph = petgraph::stable_graph::StableDiGraph<ResolvedPackage, EcoString>;

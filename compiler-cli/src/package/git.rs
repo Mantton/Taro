@@ -1,49 +1,14 @@
-use crate::package::{
-    lockfile::canonical_git_cache_key,
-    manifest::{RefSpec, ResolvedPackage, Selector},
-    utils::{cache_home, canonicalize_git_url},
-};
-use compiler::constants::{PACKAGE_STORE, VCS_REMOTE_NAME};
-use ecow::EcoString;
-use git2::{Oid, Repository, build::CheckoutBuilder};
-use std::path::PathBuf;
+//! Git access for packages: remote ref listing, the bare package store, and
+//! fetching single commits. Package sources are installed from Git objects by
+//! [`crate::package::tree`], never checked out.
 
-pub fn checkout_branch(repo: &git2::Repository, name: &str) -> Result<Oid, git2::Error> {
-    let branch = repo.find_branch(name, git2::BranchType::Local)?;
-    let refname = branch
-        .get()
-        .name()
-        .ok_or_else(|| git2::Error::from_str("Non-UTF8 branch refname"))?;
+use crate::package::{lockfile::store_key, tree, utils::cache_home};
+use compiler::constants::PACKAGE_STORE;
+use git2::{Direction, Oid, Repository};
+use std::{collections::BTreeMap, path::Path};
 
-    let oid = repo.refname_to_id(refname)?;
-
-    // Attach HEAD to the branch, then update the working tree to match it.
-    repo.set_head(refname)?;
-    repo.checkout_head(Some(
-        CheckoutBuilder::new().force(), // overwrite local changes; remove if you prefer "safe" checkout
-    ))?;
-    Ok(oid)
-}
-
-pub fn checkout_detached(
-    repo: &git2::Repository,
-    commit: &git2::Commit,
-) -> Result<Oid, git2::Error> {
-    // Put HEAD in detached state at the commit, then update the working tree to match it.
-    repo.set_head_detached(commit.id())?;
-    repo.checkout_head(Some(
-        CheckoutBuilder::new().force(), // overwrite local changes; remove if you prefer "safe" checkout
-    ))?;
-    Ok(commit.id())
-}
-
-pub fn branch_exists(repo: &git2::Repository, name: &str) -> bool {
-    repo.find_branch(name, git2::BranchType::Local).is_ok()
-}
-
-/// Reference: https://github.com/rust-lang/git2-rs/blob/master/examples/fetch.rs
-/// Which credential sources one fetch has offered, so a rejected credential
-/// moves on to the next source instead of being retried forever.
+/// Which credential sources one connection has offered, so a rejected
+/// credential moves on to the next source instead of being retried forever.
 #[derive(Default)]
 struct CredentialAttempts {
     username: bool,
@@ -54,7 +19,7 @@ struct CredentialAttempts {
 
 /// Authenticates the way `git` does: an SSH agent for SSH remotes, the
 /// user's Git credential helpers for HTTPS, then the platform's default
-/// credentials. Each source is offered once per fetch.
+/// credentials. Each source is offered once per connection.
 fn next_credential(
     config: Option<&git2::Config>,
     attempts: &mut CredentialAttempts,
@@ -89,257 +54,180 @@ fn next_credential(
     )))
 }
 
-/// Fetch options for package remotes, with the user's Git credentials.
-fn fetch_options<'a>() -> git2::FetchOptions<'a> {
+/// Remote callbacks carrying the user's Git credentials.
+fn remote_callbacks<'a>() -> git2::RemoteCallbacks<'a> {
     let config = git2::Config::open_default().ok();
     let mut attempts = CredentialAttempts::default();
     let mut callbacks = git2::RemoteCallbacks::new();
     callbacks.credentials(move |url, username, allowed| {
         next_credential(config.as_ref(), &mut attempts, url, username, allowed)
     });
-    let mut options = git2::FetchOptions::new();
-    options.remote_callbacks(callbacks);
-    options
+    callbacks
 }
 
-/// Clones a package repository with the same credentials as [`fetch_repo`].
-pub fn clone_repo(url: &str, path: &std::path::Path) -> Result<Repository, git2::Error> {
-    git2::build::RepoBuilder::new()
-        .fetch_options(fetch_options())
-        .clone(url, path)
+/// libgit2's local transport cannot make shallow fetches.
+fn is_local(url: &str) -> bool {
+    url.starts_with('/') || url.starts_with("file://") || url.starts_with('.')
 }
 
-pub fn fetch_repo(repo: &git2::Repository) -> Result<(), git2::Error> {
-    let mut remote = repo.find_remote(VCS_REMOTE_NAME)?;
-    let mut fetch_options = fetch_options();
-    fetch_options.download_tags(git2::AutotagOption::All); // Include all tags
-
-    remote.fetch(
-        &[
-            "refs/heads/*:refs/remotes/origin/*",
-            "refs/tags/*:refs/tags/*",
-        ],
-        Some(&mut fetch_options),
-        None,
-    )?;
-
-    // Disconnect the underlying connection to prevent from idling.
-    remote.disconnect()?;
-
-    remote.update_tips(
-        None,
-        git2::RemoteUpdateFlags::UPDATE_FETCHHEAD,
-        git2::AutotagOption::All,
-        None,
-    )?;
-
-    Ok(())
-}
-
-pub fn repo_origin_url(repo: &Repository) -> Result<String, String> {
-    let remote = repo
-        .find_remote(VCS_REMOTE_NAME)
-        .map_err(|e| format!("failed to lookup '{}': {}", VCS_REMOTE_NAME, e))?;
-    let Some(url) = remote.url() else {
-        return Err(format!("'{}' remote does not have a URL", VCS_REMOTE_NAME));
-    };
-
-    canonicalize_git_url(url)
-}
-
-pub fn ensure_repo_origin(repo: &Repository, expected_canonical_url: &str) -> Result<(), String> {
-    let actual = repo_origin_url(repo)?;
-    if actual == expected_canonical_url {
-        Ok(())
+/// The bare repository that holds fetched commits of `package`. The caller
+/// holds the package cache lock.
+pub fn open_store(package: &str) -> Result<Repository, String> {
+    let root = cache_home()?.join(PACKAGE_STORE);
+    let path = root.join(store_key(package));
+    if path.exists() {
+        Repository::open_bare(&path)
+            .map_err(|e| format!("cannot open the package store '{}': {e}", path.display()))
     } else {
-        Err(format!(
-            "repository origin mismatch (expected '{}', found '{}')",
-            expected_canonical_url, actual
-        ))
+        std::fs::create_dir_all(&root)
+            .map_err(|e| format!("cannot create the package store '{}': {e}", root.display()))?;
+        Repository::init_bare(&path)
+            .map_err(|e| format!("cannot create the package store '{}': {e}", path.display()))
     }
 }
 
-pub fn checkout_revision(repo: &Repository, revision: Oid) -> Result<(), String> {
-    let commit = repo
-        .find_commit(revision)
-        .map_err(|_| format!("unable to locate locked revision {}", revision))?;
-    checkout_detached(repo, &commit)
-        .map(|_| ())
-        .map_err(|e| format!("failed to checkout locked revision {}: {}", revision, e))
+/// A remote's refs, as `git ls-remote` reports them.
+#[derive(Debug, Default)]
+pub struct RemoteRefs {
+    /// Tag name (without `refs/tags/`) to the commit it peels to.
+    pub tags: BTreeMap<String, Oid>,
+    /// Branch name (without `refs/heads/`) to its commit.
+    pub branches: BTreeMap<String, Oid>,
+    /// The branch the remote's `HEAD` points at.
+    pub default_branch: Option<String>,
 }
 
-pub fn revision_exists(repo: &Repository, revision: Oid) -> bool {
-    repo.find_commit(revision).is_ok()
+/// Lists `url`'s tags and branches without fetching any objects.
+pub fn list_remote(store: &Repository, url: &str) -> Result<RemoteRefs, String> {
+    let mut remote = store
+        .remote_anonymous(url)
+        .map_err(|e| format!("invalid Git remote '{url}': {e}"))?;
+    let connection = remote
+        .connect_auth(Direction::Fetch, Some(remote_callbacks()), None)
+        .map_err(|e| format!("cannot reach '{url}': {e}"))?;
+    let mut refs = RemoteRefs::default();
+    let mut peeled = BTreeMap::new();
+    for head in connection
+        .list()
+        .map_err(|e| format!("cannot list the refs of '{url}': {e}"))?
+    {
+        let name = head.name();
+        if let Some(tag) = name.strip_prefix("refs/tags/") {
+            match tag.strip_suffix("^{}") {
+                Some(tag) => {
+                    peeled.insert(tag.to_string(), head.oid());
+                }
+                None => {
+                    refs.tags.insert(tag.to_string(), head.oid());
+                }
+            }
+        } else if let Some(branch) = name.strip_prefix("refs/heads/") {
+            refs.branches.insert(branch.to_string(), head.oid());
+        }
+    }
+    // An annotated tag is advertised twice; its `^{}` entry is the commit.
+    for (tag, commit) in peeled {
+        refs.tags.insert(tag, commit);
+    }
+    refs.default_branch = connection
+        .default_branch()
+        .ok()
+        .and_then(|name| name.as_str().map(str::to_string))
+        .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_string));
+    Ok(refs)
 }
 
-pub fn checkout_refspec(
-    repo: &Repository,
-    refspec: &RefSpec,
-) -> Result<(git2::Oid, Selector), git2::Error> {
-    if repo.is_bare() {
-        return Err(git2::Error::from_str(
-            "Cannot checkout in a bare repository",
+/// How a commit may be requested from a remote.
+#[derive(Debug, Clone)]
+pub enum Route {
+    /// The commit itself. Some servers refuse unadvertised commits.
+    Commit,
+    /// A ref the commit must peel to, such as `refs/tags/v1.2.0`.
+    Ref(String),
+}
+
+/// Makes `commit` and its tree available in `store`, fetching it shallowly
+/// from `url` by each route in turn. A ref route only counts when the ref
+/// still peels to `commit`: a moved tag never substitutes other bytes.
+pub fn fetch_commit(
+    store: &Repository,
+    url: &str,
+    commit: Oid,
+    routes: &[Route],
+) -> Result<(), String> {
+    if store.find_commit(commit).is_ok() {
+        return Ok(());
+    }
+    let local = format!("refs/taro/{commit}");
+    let mut failures = Vec::new();
+    for route in routes {
+        let source = match route {
+            Route::Commit => commit.to_string(),
+            Route::Ref(name) => name.clone(),
+        };
+        let refspec = format!("+{source}:{local}");
+        if let Err(error) = fetch(store, url, &refspec) {
+            failures.push(format!("{source}: {}", error.message()));
+            continue;
+        }
+        let fetched = store
+            .revparse_single(&local)
+            .and_then(|object| object.peel_to_commit())
+            .map(|found| found.id());
+        match fetched {
+            Ok(found) if found == commit => return Ok(()),
+            Ok(found) => failures.push(format!("{source} now points at {found}")),
+            Err(error) => failures.push(format!("{source}: {}", error.message())),
+        }
+    }
+    Err(format!(
+        "cannot fetch commit {commit} from '{url}' ({})",
+        failures.join("; ")
+    ))
+}
+
+fn fetch(store: &Repository, url: &str, refspec: &str) -> Result<(), git2::Error> {
+    let mut remote = store.remote_anonymous(url)?;
+    let mut options = git2::FetchOptions::new();
+    options.remote_callbacks(remote_callbacks());
+    options.download_tags(git2::AutotagOption::None);
+    if !is_local(url) {
+        options.depth(1);
+    }
+    remote.fetch(&[refspec], Some(&mut options), None)?;
+    remote.disconnect()
+}
+
+/// Accepts `1.2.3` or `v1.2.3`.
+pub fn parse_tag_version(tag: &str) -> Option<semver::Version> {
+    let version = tag.strip_prefix('v').unwrap_or(tag);
+    semver::Version::parse(version).ok()
+}
+
+/// Installs `commit` from `store` at `destination` and returns its tree
+/// hash. With `expected`, a commit whose hash differs is rejected before
+/// anything is written. The caller holds the package cache lock.
+///
+/// The sources are written to a staging directory and renamed into place, so
+/// a revision directory only ever appears complete. Builds read installed
+/// sources without the cache lock, so an installed revision is never
+/// rewritten in place; a damaged one is swapped out whole.
+pub fn install(
+    store: &Repository,
+    commit: Oid,
+    destination: &Path,
+    expected: Option<&str>,
+) -> Result<String, String> {
+    let entries = tree::entries(store, commit)?;
+    let hash = tree::hash_entries(store, &entries)?;
+    if let Some(expected) = expected
+        && expected != hash
+    {
+        return Err(format!(
+            "commit {commit} does not match the locked tree hash (expected '{expected}', found '{hash}')"
         ));
     }
 
-    match refspec {
-        RefSpec::Commit(revision) => {
-            let commit = repo.revparse_single(&revision)?.peel_to_commit()?;
-            let oid = checkout_detached(repo, &commit)?;
-            return Ok((oid, Selector::Commit(oid)));
-        }
-        RefSpec::Tag(tag) => {
-            // Try a fully qualified tag ref first; fall back to generic revparse.
-            let obj = repo
-                .revparse_single(&format!("refs/tags/{tag}"))
-                .or_else(|_| repo.revparse_single(&tag))?;
-            let commit = obj.peel_to_commit()?;
-            let oid = checkout_detached(repo, &commit)?;
-            return Ok((oid, Selector::Tag(tag.clone())));
-        }
-        RefSpec::Branch(name) => {
-            let oid = checkout_branch(repo, &name)?;
-            return Ok((oid, Selector::Branch(name.clone())));
-        }
-        RefSpec::DefaultBranch => {
-            if branch_exists(repo, "main") {
-                checkout_branch(repo, "main").map(|oid| (oid, Selector::Branch("main".into())))
-            } else if branch_exists(repo, "master") {
-                checkout_branch(repo, "master").map(|oid| (oid, Selector::Branch("master".into())))
-            } else if let Ok(head) = repo.head() {
-                if head.is_branch() {
-                    if let Some(name) = head.shorthand() {
-                        return checkout_branch(repo, name)
-                            .map(|oid| (oid, Selector::Branch(name.into())));
-                    }
-                }
-                Err(git2::Error::from_str(
-                    "No 'main' or 'master' found, and HEAD is not a local branch",
-                ))
-            } else {
-                Err(git2::Error::from_str(
-                    "No 'main' or 'master' found, and no usable HEAD",
-                ))
-            }
-        }
-        RefSpec::Version(version_req) => {
-            checkout_version_req(repo, version_req).map(|(oid, tag)| (oid, Selector::Tag(tag)))
-        }
-    }
-}
-
-fn checkout_version_req(
-    repo: &Repository,
-    req: &semver::VersionReq,
-) -> Result<(Oid, EcoString), git2::Error> {
-    checkout_version_reqs(repo, std::slice::from_ref(req))
-}
-
-pub fn checkout_version_reqs(
-    repo: &Repository,
-    reqs: &[semver::VersionReq],
-) -> Result<(Oid, EcoString), git2::Error> {
-    let tag = best_tag_for_version_reqs(repo, reqs)?;
-    let obj = repo
-        .revparse_single(&format!("refs/tags/{tag}"))
-        .or_else(|_| repo.revparse_single(&tag))?; // fallback if tag is peeled
-    let commit = obj.peel_to_commit()?;
-    checkout_detached(repo, &commit).map(|oid| (oid, tag.into()))
-}
-
-fn best_tag_for_version_reqs(
-    repo: &Repository,
-    reqs: &[semver::VersionReq],
-) -> Result<String, git2::Error> {
-    let names = repo.tag_names(None)?; // all tag names
-    let mut candidates: Vec<(semver::Version, String)> = Vec::new();
-
-    for name in names.iter().flatten() {
-        if let Some(ver) = parse_tag_version(name) {
-            if reqs.iter().all(|req| req.matches(&ver)) {
-                candidates.push((ver, name.to_string()));
-            }
-        }
-    }
-
-    if candidates.is_empty() {
-        return Err(git2::Error::from_str(&format!(
-            "No tag satisfies version requirements: {}",
-            reqs.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        )));
-    }
-
-    // Pick the highest semver that matches the requirement
-    candidates.sort_by(|a, b| a.0.cmp(&b.0));
-    let (_v, name) = candidates.pop().unwrap();
-    Ok(name)
-}
-
-pub fn parse_tag_version(tag: &str) -> Option<semver::Version> {
-    // Accept "1.2.3" or "v1.2.3"
-    semver::Version::parse(tag).ok().or_else(|| {
-        tag.strip_prefix('v')
-            .and_then(|s| semver::Version::parse(s).ok())
-    })
-}
-
-/// Installs `revision` as the package's source directory. The caller holds the
-/// package cache lock.
-pub fn install_revision(package: ResolvedPackage, revision: Oid) -> Result<PathBuf, String> {
-    let canonical_url = match &package.source {
-        crate::package::manifest::ResolvedSource::Git { url, .. } => canonicalize_git_url(url)?,
-        _ => {
-            return Err(format!(
-                "install_revision only supports git packages (got '{}')",
-                package.package.0
-            ));
-        }
-    };
-    let source = cache_home()?
-        .join(PACKAGE_STORE)
-        .join(canonical_git_cache_key(&package.package.0, &canonical_url));
-
-    let destination = package.path()?;
-
-    let repo = Repository::open(&source).map_err(|err| {
-        format!(
-            "failed to open source for '{}' @ {:?}: {}",
-            package.package.0, source, err
-        )
-    })?;
-
-    // Find Commit
-    // Resolve the commit (use `find_commit` for an Oid)
-    let commit = repo.find_commit(revision).map_err(|_| {
-        format!(
-            "unable to locate revision {} of package {}",
-            revision, package.package.0
-        )
-    })?;
-
-    // We need a working directory to materialize files
-    let workdir = repo.workdir().ok_or_else(|| {
-        format!(
-            "source repository at {:?} is bare; cannot checkout to working directory",
-            source
-        )
-    })?;
-
-    // Detach HEAD at the requested commit and checkout files
-    repo.set_head_detached(commit.id())
-        .map_err(|e| format!("failed to detach HEAD: {}", e))?;
-    let mut co = CheckoutBuilder::new();
-    co.force().remove_untracked(true).remove_ignored(true);
-    repo.checkout_head(Some(&mut co))
-        .map_err(|e| format!("failed to checkout tree: {}", e))?;
-
-    // Copy into a staging directory and rename it into place, so a revision
-    // directory only ever appears complete. Builds read installed sources
-    // without the cache lock, so an installed revision is never rewritten in
-    // place; a damaged one is swapped out whole.
     let parent = destination
         .parent()
         .ok_or_else(|| format!("install location {:?} has no parent", destination))?;
@@ -357,53 +245,27 @@ pub fn install_revision(package: ResolvedPackage, revision: Oid) -> Result<PathB
             })?;
         }
     }
-    std::fs::create_dir_all(&staging).map_err(|err| {
-        format!(
-            "failed to create install location for {}: {}",
-            package.package.0, err
-        )
-    })?;
-
-    // Copy the *working tree* contents (not the .git dir)
-    let mut options = fs_extra::dir::CopyOptions::new();
-    options.overwrite = true;
-    options.content_only = true;
-    fs_extra::dir::copy(workdir, &staging, &options).map_err(|err| {
-        format!(
-            "failed to copy directory from {:?} to {:?}: {}",
-            workdir, staging, err
-        )
-    })?;
-
-    // Remove any `.git` that may have been copied (extra safety)
-    let git_dir = staging.join(".git");
-    if git_dir.is_dir() {
-        std::fs::remove_dir_all(&git_dir)
-            .map_err(|err| format!("failed to remove .git at {:?}: {}", git_dir, err))?;
-    }
+    tree::write_entries(store, &entries, &staging)?;
 
     let replacing = destination.exists();
     if replacing {
-        std::fs::rename(&destination, &stale).map_err(|err| {
-            format!("failed to retire {:?}: {}", destination, err)
-        })?;
+        std::fs::rename(destination, &stale)
+            .map_err(|err| format!("failed to retire {:?}: {}", destination, err))?;
     }
-    std::fs::rename(&staging, &destination).map_err(|err| {
-        format!("failed to move {:?} into place: {}", staging, err)
-    })?;
+    std::fs::rename(&staging, destination)
+        .map_err(|err| format!("failed to move {:?} into place: {}", staging, err))?;
     if replacing {
         std::fs::remove_dir_all(&stale)
             .map_err(|err| format!("failed to remove {:?}: {}", stale, err))?;
     }
-
-    Ok(destination)
+    Ok(hash)
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CredentialAttempts, next_credential};
+    use super::{CredentialAttempts, Route, fetch_commit, list_remote, next_credential};
     use crate::test_support::TempDir;
-    use git2::CredentialType;
+    use git2::{CredentialType, Repository, Signature};
     use std::os::unix::fs::PermissionsExt;
 
     #[test]
@@ -445,5 +307,45 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    fn commit(repo: &Repository, message: &str) -> git2::Oid {
+        let tree = repo.treebuilder(None).unwrap().write().unwrap();
+        let tree = repo.find_tree(tree).unwrap();
+        let signature = Signature::now("Taro Test", "taro@example.com").unwrap();
+        let parents: Vec<_> = repo.head().ok().map(|head| head.peel_to_commit().unwrap()).into_iter().collect();
+        let parents: Vec<_> = parents.iter().collect();
+        repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &parents)
+            .unwrap()
+    }
+
+    #[test]
+    fn moved_tags_never_substitute_the_requested_commit() {
+        let workspace = TempDir::new("moved-tag");
+        let upstream = Repository::init(workspace.join("upstream")).unwrap();
+        let first = commit(&upstream, "first");
+        let signature = Signature::now("Taro Test", "taro@example.com").unwrap();
+        let object = upstream.find_object(first, None).unwrap();
+        upstream.tag("v1.0.0", &object, &signature, "v1.0.0", false).unwrap();
+        let url = workspace.join("upstream").to_string_lossy().into_owned();
+
+        let refs = list_remote(&Repository::init_bare(workspace.join("probe")).unwrap(), &url)
+            .unwrap();
+        assert_eq!(refs.tags["v1.0.0"], first, "annotated tags peel to their commit");
+
+        // The tag moves to an unrelated commit after a lockfile recorded
+        // `first`, so fetching the tag does not bring `first` along.
+        let tree = upstream.find_commit(first).unwrap().tree().unwrap();
+        let second = upstream
+            .commit(None, &signature, &signature, "second", &tree, &[])
+            .unwrap();
+        let object = upstream.find_object(second, None).unwrap();
+        upstream.tag("v1.0.0", &object, &signature, "v1.0.0", true).unwrap();
+        let store = Repository::init_bare(workspace.join("store")).unwrap();
+        let tag_only = [Route::Ref("refs/tags/v1.0.0".into())];
+        let error = fetch_commit(&store, &url, first, &tag_only).unwrap_err();
+        assert!(error.contains("now points at"), "{error}");
+        fetch_commit(&store, &url, first, &[Route::Commit]).expect("the commit is still fetchable");
+        assert!(store.find_commit(first).is_ok());
     }
 }

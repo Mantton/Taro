@@ -1,16 +1,16 @@
 use crate::package::{
-    git::{self, checkout_refspec, fetch_repo},
-    integrity,
-    lockfile::{self, LockFile, LockPackage, LockSourceType},
+    git::{self, RemoteRefs, Route},
+    lockfile::{self, LoadError, LockFile, LockPackage, LockSourceType},
     manifest::{
         DependencyGraph, Manifest, NormalizedManifest, PackageIdentifier, RefSpec, ResolvedPackage,
-        ResolvedSource, Selector, SourceSpec, UnresolvedDependency, ValidatedDependencyGraph,
+        ResolvedSource, SourceSpec, UnresolvedDependency, ValidatedDependencyGraph, installed_path,
     },
-    utils::{cache_home, canonicalize_git_url},
+    tree,
+    utils::{cache_home, derive_git_url},
 };
 use compiler::{
     compile::source::DiskSources,
-    constants::{LOCK_FILE, MANIFEST_FILE, PACKAGE_STORE},
+    constants::{LOCK_FILE, MANIFEST_FILE},
     error::{CompileResult, ReportedError},
 };
 use ecow::EcoString;
@@ -18,8 +18,8 @@ use petgraph::algo::toposort;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{collections::BTreeMap, path::PathBuf};
 
-/// Serializes syncs that share a package cache: Git fetches and checkouts in
-/// the package store, and installs of package sources.
+/// Serializes syncs that share a package cache: Git fetches in the package
+/// store, and installs of package sources.
 const CACHE_LOCK_FILE: &str = "package-cache.lock";
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -49,10 +49,29 @@ pub fn sync_dependencies(
     })?;
 
     let lock_path = root.join(LOCK_FILE);
-    let existing_lock = lockfile::load(&lock_path).map_err(|e| {
-        eprintln!("error: {}", e);
-        ReportedError
-    })?;
+    let existing_lock = match lockfile::load(&lock_path) {
+        Ok(lock) => lock,
+        Err(LoadError::Outdated(version)) if !options.strict_mode() => {
+            eprintln!(
+                "warning: regenerating lockfile '{}' (version {} is no longer supported)",
+                lock_path.display(),
+                version
+            );
+            None
+        }
+        Err(error @ LoadError::Outdated(_)) => {
+            eprintln!(
+                "error: lockfile '{}': {}; run with --update-lock to regenerate it",
+                lock_path.display(),
+                error
+            );
+            return Err(ReportedError);
+        }
+        Err(error) => {
+            eprintln!("error: {}", error);
+            return Err(ReportedError);
+        }
+    };
 
     if options.strict_mode() && existing_lock.is_none() {
         eprintln!(
@@ -76,7 +95,9 @@ pub fn sync_dependencies(
         package_manifests: Default::default(),
         package_dependencies: Default::default(),
         resolved_package_dependencies: Default::default(),
-        expected_tree_hashes: Default::default(),
+        transports: Default::default(),
+        remote_refs: Default::default(),
+        verified_installs: Default::default(),
         installed_tree_hashes: Default::default(),
         warnings: Default::default(),
         cache_lock: None,
@@ -131,7 +152,13 @@ struct Actor<'arena> {
     package_dependencies: FxHashMap<RPkg<'arena>, Vec<(EcoString, UPkg<'arena>)>>,
     resolved_package_dependencies: FxHashMap<RPkg<'arena>, FxHashMap<EcoString, RPkg<'arena>>>,
 
-    expected_tree_hashes: FxHashMap<RPkg<'arena>, String>,
+    /// URLs the root manifest fetches packages from instead of the URL their
+    /// names imply.
+    transports: FxHashMap<PackageIdentifier, EcoString>,
+    /// Each remote is listed once per sync, however often resolution loops.
+    remote_refs: FxHashMap<PackageIdentifier, RemoteRefs>,
+    /// Installed directories already checked against a tree hash.
+    verified_installs: FxHashMap<PathBuf, String>,
     installed_tree_hashes: FxHashMap<RPkg<'arena>, String>,
     warnings: FxHashSet<String>,
     cache_lock: Option<std::fs::File>,
@@ -145,10 +172,11 @@ struct Arenas {
 type UPkg<'a> = internment::ArenaIntern<'a, UnresolvedDependency>;
 type RPkg<'a> = internment::ArenaIntern<'a, ResolvedPackage>;
 
+/// Git requests are grouped by package name alone: one name is one package,
+/// whatever URL it is fetched from.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct GitGroupKey {
     package: PackageIdentifier,
-    canonical_url: EcoString,
 }
 
 #[derive(Clone)]
@@ -232,7 +260,6 @@ impl<'a> Actor<'a> {
         for _ in 0..64 {
             self.resolution_map.clear();
             self.package_dependencies.clear();
-            self.expected_tree_hashes.clear();
 
             let mut pending = vec![root_package];
             let mut seen_packages = FxHashSet::default();
@@ -278,14 +305,20 @@ impl<'a> Actor<'a> {
                             self.resolution_map.insert(udep, selection);
                             pending.push(selection);
                         }
-                        SourceSpec::Git { url, refspec } => {
-                            let canonical_url = canonicalize_git_url(url).map_err(|err| {
-                                eprintln!("error: failed to resolve git dependency: {}", err);
-                                ReportedError
-                            })?;
+                        SourceSpec::Git { transport, refspec } => {
+                            if let Some(transport) = transport {
+                                if !is_root_manifest {
+                                    eprintln!(
+                                        "error: dependency '{}' sets `git` for '{}', but only the root manifest may choose where a package is fetched from",
+                                        manifest.path.0, udep.package.0
+                                    );
+                                    return Err(ReportedError);
+                                }
+                                self.transports
+                                    .insert(udep.package.clone(), transport.clone());
+                            }
                             let key = GitGroupKey {
                                 package: udep.package.clone(),
-                                canonical_url: canonical_url.into(),
                             };
                             let requested = refspec.request_string();
                             git_groups.entry(key.clone()).or_default().push(GitRequest {
@@ -306,7 +339,7 @@ impl<'a> Actor<'a> {
 
             let mut next_git_selections = FxHashMap::<GitGroupKey, RPkg<'a>>::default();
             for (key, requests) in git_groups {
-                let (selection, manifest, expected_tree_hash) =
+                let (selection, manifest) =
                     self.resolve_git_group(&key, &requests).map_err(|err| {
                         eprintln!("error: failed to resolve git dependency: {}", err);
                         ReportedError
@@ -317,9 +350,6 @@ impl<'a> Actor<'a> {
                 }
 
                 self.package_manifests.entry(selection).or_insert(manifest);
-                if let Some(hash) = expected_tree_hash {
-                    self.expected_tree_hashes.insert(selection, hash);
-                }
                 next_git_selections.insert(key, selection);
             }
 
@@ -355,12 +385,25 @@ impl<'a> Actor<'a> {
         self.package_manifests.entry(dependency).or_insert(manifest);
         Ok(dependency)
     }
+    /// The URL `package` is fetched from: the root manifest's `git` override,
+    /// or the HTTPS URL its name implies.
+    fn fetch_url(&self, package: &PackageIdentifier) -> Result<EcoString, String> {
+        if let Some(url) = self.transports.get(package) {
+            return Ok(url.clone());
+        }
+        derive_git_url(&package.0).ok_or_else(|| {
+            format!(
+                "cannot derive a Git URL for '{}'; set `git` in the root manifest",
+                package.0
+            )
+        })
+    }
 
     fn resolve_git_group(
         &mut self,
         key: &GitGroupKey,
         requests: &[GitRequest<'a>],
-    ) -> Result<(RPkg<'a>, NormalizedManifest, Option<String>), String> {
+    ) -> Result<(RPkg<'a>, NormalizedManifest), String> {
         let request_strings = normalized_request_strings(requests);
         for request in requests {
             if request.refspec.is_mutable() {
@@ -371,208 +414,175 @@ impl<'a> Actor<'a> {
             }
         }
 
+        let name = key.package.0.clone();
+        let url = self.fetch_url(&key.package)?;
         let lock_hit = if self.options.update_lock {
             None
         } else {
             self.lockfile.as_ref().and_then(|lock| {
-                lock.find_git_requests(&key.package.0, key.canonical_url.as_ref(), &request_strings)
+                lock.find_git_requests(&name, &url, &request_strings)
                     .cloned()
             })
         };
 
-        let (package_source, revision, selector, expected_tree_hash) = if let Some(entry) = lock_hit
-        {
+        let (revision, tag, locked_hash) = if let Some(entry) = lock_hit {
             let revision_str = entry.revision.as_ref().ok_or_else(|| {
-                format!("lockfile entry for '{}' is missing revision", key.package.0)
+                format!("lockfile entry for '{}' is missing revision", name)
             })?;
             let revision = git2::Oid::from_str(revision_str).map_err(|e| {
                 format!(
                     "invalid lockfile revision '{}' for '{}': {}",
-                    revision_str, key.package.0, e
+                    revision_str, name, e
                 )
             })?;
-            let package_source = self.ensure_package_cache(
-                &key.package,
-                key.canonical_url.as_ref(),
-                Some(revision),
-            )?;
-            let repo = git2::Repository::open(&package_source).map_err(|err| {
-                format!(
-                    "failed to open package cache for '{}' at '{}': {}",
-                    key.package.0,
-                    package_source.display(),
-                    err
-                )
+            let tree_hash = entry.tree_hash.clone().ok_or_else(|| {
+                format!("lockfile entry for '{}' is missing tree_hash", name)
             })?;
-            git::checkout_revision(&repo, revision)?;
-            (
-                package_source,
-                revision,
-                Selector::Commit(revision),
-                entry.tree_hash.clone(),
-            )
+            self.ensure_locked_install(&name, &url, revision, entry.tag.as_deref(), &tree_hash)?;
+            (revision, entry.tag.map(EcoString::from), Some(tree_hash))
         } else {
-            let package_source =
-                self.ensure_package_cache(&key.package, key.canonical_url.as_ref(), None)?;
-            let repo = git2::Repository::open(&package_source).map_err(|err| {
-                format!(
-                    "failed to open package cache for '{}' at '{}': {}",
-                    key.package.0,
-                    package_source.display(),
-                    err
-                )
-            })?;
-            let (revision, selector) = checkout_group_requests(&repo, key, requests)
-                .map_err(|err| format!("failed to checkout dependency – {}", err))?;
-            (package_source, revision, selector, None)
+            self.lock_cache()?;
+            let store = git::open_store(&name)?;
+            if !self.remote_refs.contains_key(&key.package) {
+                let refs = git::list_remote(&store, &url)?;
+                self.remote_refs.insert(key.package.clone(), refs);
+            }
+            let selection = select_revision(&self.remote_refs[&key.package], key, &url, requests)?;
+            git::fetch_commit(&store, &url, selection.revision, &selection.routes)?;
+            (selection.revision, selection.tag.map(EcoString::from), None)
         };
 
-        let manifest = Manifest::parse(&package_source.join(MANIFEST_FILE), &DiskSources)?;
-        let manifest = manifest.normalize(&package_source, &DiskSources)?;
+        // A fresh selection is read from Git objects; a locked one from its
+        // verified install.
+        let destination = installed_path(&name, revision)?;
+        let manifest_text = if locked_hash.is_some() {
+            let path = destination.join(MANIFEST_FILE);
+            std::fs::read_to_string(&path)
+                .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?
+        } else {
+            let store = git::open_store(&name)?;
+            tree::read_text(&store, revision, MANIFEST_FILE)?.ok_or_else(|| {
+                format!("'{}' at {} has no {}", url, revision, MANIFEST_FILE)
+            })?
+        };
+        let manifest = toml::from_str::<Manifest>(&manifest_text).map_err(|e| {
+            format!("failed to parse the manifest of '{}' at {}: {}", name, revision, e)
+        })?;
+        let manifest = manifest.normalize(&destination, &DiskSources)?;
+        if manifest.path != key.package {
+            return Err(format!(
+                "'{}' at {} is the package '{}', not '{}'",
+                url, revision, manifest.path.0, name
+            ));
+        }
+
         let dependency = self.intern_rdep(ResolvedPackage {
             package: key.package.clone(),
             source: ResolvedSource::Git {
-                url: key.canonical_url.clone(),
+                url,
                 revision,
-                selector,
+                tag,
                 requests: request_strings.into_iter().map(EcoString::from).collect(),
             },
             kind: manifest.kind,
             no_std_prelude: manifest.no_std_prelude,
         });
+        if let Some(hash) = locked_hash {
+            self.installed_tree_hashes.insert(dependency, hash);
+        }
 
-        Ok((dependency, manifest, expected_tree_hash))
+        Ok((dependency, manifest))
     }
 
-    fn ensure_package_cache(
+    /// Whether `destination` holds exactly the sources `tree_hash` describes.
+    fn install_verified(&mut self, destination: &PathBuf, tree_hash: &str) -> bool {
+        if self.verified_installs.get(destination).map(String::as_str) == Some(tree_hash) {
+            return true;
+        }
+        let verified = destination.is_dir()
+            && tree::hash_installed(destination).is_ok_and(|hash| hash == tree_hash);
+        if verified {
+            self.verified_installs
+                .insert(destination.clone(), tree_hash.to_string());
+        }
+        verified
+    }
+
+    /// Makes the locked revision's sources available. A verified install is
+    /// used as is, without the cache lock, the package store or the network.
+    /// Otherwise the locked commit is fetched by its SHA, or through its
+    /// recorded tag if that still points at it, and checked against the
+    /// locked tree hash before it is installed.
+    fn ensure_locked_install(
         &mut self,
-        package: &PackageIdentifier,
-        canonical_url: &str,
-        required_revision: Option<git2::Oid>,
-    ) -> Result<PathBuf, String> {
+        name: &str,
+        url: &str,
+        revision: git2::Oid,
+        tag: Option<&str>,
+        tree_hash: &str,
+    ) -> Result<(), String> {
+        let destination = installed_path(name, revision)?;
+        if self.install_verified(&destination, tree_hash) {
+            return Ok(());
+        }
         self.lock_cache()?;
-        let store_root = cache_home()?.join(PACKAGE_STORE);
-        std::fs::create_dir_all(&store_root).map_err(|e| {
-            format!(
-                "failed to create package cache root '{}': {}",
-                store_root.display(),
-                e
-            )
-        })?;
-
-        let cache_key = lockfile::canonical_git_cache_key(&package.0, canonical_url);
-        let cache_path = store_root.join(cache_key);
-        if cache_path.exists() {
-            let repo = git2::Repository::open(&cache_path).map_err(|err| {
-                format!(
-                    "failed to open package cache '{}': {}",
-                    cache_path.display(),
-                    err
-                )
-            })?;
-            git::ensure_repo_origin(&repo, canonical_url).map_err(|e| {
-                format!(
-                    "package cache '{}' failed origin validation ({}). Remove that directory and retry",
-                    cache_path.display(),
-                    e
-                )
-            })?;
-            if let Some(revision) = required_revision
-                && git::revision_exists(&repo, revision)
-            {
-                return Ok(cache_path);
-            }
-            fetch_repo(&repo).map_err(|err| {
-                format!(
-                    "failed to fetch repository '{}' from '{}': {}",
-                    canonical_url,
-                    cache_path.display(),
-                    err
-                )
-            })?;
-        } else {
-            eprintln!("Cloning package repository '{}'", canonical_url);
-            git::clone_repo(canonical_url, &cache_path)
-                .map_err(|err| format!("failed to clone '{}': {}", canonical_url, err))?;
+        // Another sync may have installed it while this one waited.
+        if self.install_verified(&destination, tree_hash) {
+            return Ok(());
         }
-
-        if let Some(revision) = required_revision {
-            let repo = git2::Repository::open(&cache_path).map_err(|err| {
-                format!(
-                    "failed to open package cache '{}': {}",
-                    cache_path.display(),
-                    err
-                )
-            })?;
-            if !git::revision_exists(&repo, revision) {
-                return Err(format!(
-                    "locked revision {} for '{}' is unavailable in cache '{}'",
-                    revision,
-                    package.0,
-                    cache_path.display()
-                ));
-            }
+        if destination.exists() {
+            eprintln!(
+                "warning: installed sources for '{}' do not match the lockfile; reinstalling",
+                name
+            );
         }
-
-        Ok(cache_path)
+        let store = git::open_store(name)?;
+        let mut routes = vec![Route::Commit];
+        if let Some(tag) = tag {
+            routes.push(Route::Ref(format!("refs/tags/{tag}")));
+        }
+        git::fetch_commit(&store, url, revision, &routes)?;
+        git::install(&store, revision, &destination, Some(tree_hash))
+            .map_err(|e| format!("failed to install '{}': {}", name, e))?;
+        self.verified_installs
+            .insert(destination, tree_hash.to_string());
+        Ok(())
     }
 
+    /// Installs freshly selected revisions; locked ones were installed and
+    /// verified during resolution.
     fn install_dependencies(&mut self) -> CompileResult<()> {
+        let report = |error: String| {
+            eprintln!("error: {error}");
+            ReportedError
+        };
         let selections: Vec<_> = self.package_dependencies.keys().copied().collect();
         for selection in selections {
             let ResolvedSource::Git { revision, .. } = &selection.source else {
                 continue;
             };
-            let report = |error: String| {
-                eprintln!("error: {error}");
-                ReportedError
-            };
-            let expected_hash = self.expected_tree_hashes.get(&selection).cloned();
+            if self.installed_tree_hashes.contains_key(&selection) {
+                continue;
+            }
+            let name = &selection.package.0;
             let destination = selection.path().map_err(report)?;
-
-            // Installs are renamed into place whole and never rewritten, so an
-            // existing revision directory is complete. Reuse it unless it no
-            // longer matches the lock.
-            if destination.is_dir() {
-                let installed = integrity::hash_directory(&destination).map_err(|e| {
-                    report(format!(
-                        "failed to compute integrity hash for '{}': {}",
-                        selection.package.0, e
-                    ))
-                })?;
-                if expected_hash.as_deref().is_none_or(|expected| expected == installed) {
-                    self.installed_tree_hashes.insert(selection, installed);
-                    continue;
-                }
-                eprintln!(
-                    "warning: installed sources for '{}' do not match the lockfile; reinstalling",
-                    selection.package.0
-                );
-            }
-
             self.lock_cache().map_err(report)?;
-            let destination = git::install_revision(selection.as_ref().clone(), *revision)
-                .map_err(|e| {
-                    report(format!(
-                        "failed to install git revision for '{}': {}",
-                        selection.package.0, e
-                    ))
-                })?;
-            let actual_hash = integrity::hash_directory(&destination).map_err(|e| {
-                report(format!(
-                    "failed to compute integrity hash for '{}': {}",
-                    selection.package.0, e
-                ))
-            })?;
-            if let Some(expected) = expected_hash.as_deref()
-                && actual_hash != expected
-            {
-                return Err(report(format!(
-                    "integrity verification failed for '{}' (expected '{}', found '{}')",
-                    selection.package.0, expected, actual_hash
-                )));
+            let store = git::open_store(name).map_err(report)?;
+            let expected = tree::hash_commit(&store, *revision)
+                .map_err(|e| report(format!("'{}' at {}: {}", name, revision, e)))?;
+            if !self.install_verified(&destination, &expected) {
+                if destination.exists() {
+                    eprintln!(
+                        "warning: installed sources for '{}' are damaged; reinstalling",
+                        name
+                    );
+                }
+                git::install(&store, *revision, &destination, Some(&expected))
+                    .map_err(|e| report(format!("failed to install '{}': {}", name, e)))?;
+                self.verified_installs
+                    .insert(destination, expected.clone());
             }
-            self.installed_tree_hashes.insert(selection, actual_hash);
+            self.installed_tree_hashes.insert(selection, expected);
         }
 
         Ok(())
@@ -693,6 +703,7 @@ impl<'a> Actor<'a> {
         }
     }
 
+
     fn build_lockfile(&self) -> Result<LockFile, String> {
         let root = self
             .root_package
@@ -750,14 +761,16 @@ impl<'a> Actor<'a> {
                     path: Some(lockfile::lock_relative_path(&lock_dir, abs)),
                     requests: vec!["path".into()],
                     revision: None,
+                    tag: None,
+                    version: None,
                     tree_hash: None,
                     deps,
                 },
                 ResolvedSource::Git {
                     url,
                     revision,
+                    tag,
                     requests,
-                    ..
                 } => {
                     let tree_hash = self
                         .installed_tree_hashes
@@ -780,6 +793,11 @@ impl<'a> Actor<'a> {
                         path: None,
                         requests: requests.iter().map(ToString::to_string).collect(),
                         revision: Some(revision.to_string()),
+                        tag: tag.as_ref().map(ToString::to_string),
+                        version: tag
+                            .as_deref()
+                            .and_then(git::parse_tag_version)
+                            .map(|version| version.to_string()),
                         tree_hash: Some(tree_hash),
                         deps,
                     }
@@ -803,15 +821,28 @@ fn normalized_request_strings(requests: &[GitRequest<'_>]) -> Vec<String> {
     out
 }
 
-fn checkout_group_requests(
-    repo: &git2::Repository,
+
+/// The revision a group of Git requests agrees on.
+#[derive(Debug)]
+struct Selection {
+    revision: git2::Oid,
+    /// The tag it was selected through, recorded in the lockfile.
+    tag: Option<String>,
+    /// How to fetch it, preferring advertised refs.
+    routes: Vec<Route>,
+}
+
+/// Picks the one revision that satisfies every request in a group, from the
+/// remote's advertised refs.
+fn select_revision(
+    refs: &RemoteRefs,
     key: &GitGroupKey,
+    url: &str,
     requests: &[GitRequest<'_>],
-) -> Result<(git2::Oid, Selector), String> {
+) -> Result<Selection, String> {
+    let request_strings = normalized_request_strings(requests);
     let mut version_reqs = Vec::new();
     let mut fixed_refspecs = Vec::new();
-    let request_strings = normalized_request_strings(requests);
-
     for request in requests {
         match &request.refspec {
             RefSpec::Version(req) => version_reqs.push(req.clone()),
@@ -822,49 +853,135 @@ fn checkout_group_requests(
     let mut selected = if version_reqs.is_empty() {
         None
     } else {
-        let (revision, tag) = git::checkout_version_reqs(repo, &version_reqs).map_err(|err| {
+        Some(select_version(refs, &version_reqs).map_err(|err| {
             format!(
                 "no tag for '{}' from '{}' satisfies all requests [{}]: {}",
                 key.package.0,
-                key.canonical_url,
+                url,
                 request_strings.join(", "),
                 err
             )
-        })?;
-        Some((revision, Selector::Tag(tag)))
+        })?)
     };
 
     for refspec in fixed_refspecs {
-        let (revision, selector) = checkout_refspec(repo, &refspec).map_err(|err| {
+        let candidate = select_fixed(refs, &refspec).map_err(|err| {
             format!(
                 "failed to resolve selector '{}' for '{}' from '{}': {}",
                 refspec.request_string(),
                 key.package.0,
-                key.canonical_url,
+                url,
                 err
             )
         })?;
-
-        if let Some((selected_revision, _)) = selected {
-            if selected_revision != revision {
+        match &mut selected {
+            Some(selection) if selection.revision != candidate.revision => {
                 return Err(format!(
                     "conflicting selectors for '{}' from '{}' [{}] resolve to different revisions",
                     key.package.0,
-                    key.canonical_url,
+                    url,
                     request_strings.join(", ")
                 ));
             }
-        } else {
-            selected = Some((revision, selector));
+            Some(selection) => {
+                if selection.tag.is_none() {
+                    selection.tag = candidate.tag;
+                }
+                selection.routes.extend(candidate.routes);
+            }
+            None => selected = Some(candidate),
         }
     }
 
-    selected.ok_or_else(|| {
-        format!(
-            "no requests collected for '{}' from '{}'",
-            key.package.0, key.canonical_url
-        )
+    let mut selected = selected.ok_or_else(|| {
+        format!("no requests collected for '{}' from '{}'", key.package.0, url)
+    })?;
+    if !selected.routes.iter().any(|route| matches!(route, Route::Commit)) {
+        selected.routes.push(Route::Commit);
+    }
+    Ok(selected)
+}
+
+/// The highest tagged version satisfying every requirement. `1.2.0` and
+/// `v1.2.0` name the same version, so they must point at the same commit.
+fn select_version(refs: &RemoteRefs, reqs: &[semver::VersionReq]) -> Result<Selection, String> {
+    let mut best: Option<(semver::Version, Vec<(&str, git2::Oid)>)> = None;
+    for (tag, &commit) in &refs.tags {
+        let Some(version) = git::parse_tag_version(tag) else {
+            continue;
+        };
+        if !reqs.iter().all(|req| req.matches(&version)) {
+            continue;
+        }
+        match &mut best {
+            Some((current, tags)) => match version.cmp_precedence(current) {
+                std::cmp::Ordering::Equal => tags.push((tag, commit)),
+                std::cmp::Ordering::Greater => best = Some((version, vec![(tag, commit)])),
+                std::cmp::Ordering::Less => {}
+            },
+            None => best = Some((version, vec![(tag, commit)])),
+        }
+    }
+
+    let Some((_, mut tags)) = best else {
+        return Err(format!(
+            "no tag satisfies version requirements: {}",
+            reqs.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ));
+    };
+    tags.sort();
+    let (tag, revision) = *tags.last().expect("at least one tag");
+    if let Some((other, _)) = tags.iter().find(|(_, commit)| *commit != revision) {
+        return Err(format!(
+            "tags `{other}` and `{tag}` name the same version but point at different commits"
+        ));
+    }
+    Ok(Selection {
+        revision,
+        tag: Some(tag.to_string()),
+        routes: vec![Route::Ref(format!("refs/tags/{tag}"))],
     })
+}
+
+fn select_fixed(refs: &RemoteRefs, refspec: &RefSpec) -> Result<Selection, String> {
+    let branch = |name: &str| {
+        refs.branches
+            .get(name)
+            .map(|&revision| Selection {
+                revision,
+                tag: None,
+                routes: vec![Route::Ref(format!("refs/heads/{name}"))],
+            })
+            .ok_or_else(|| format!("the remote has no branch `{name}`"))
+    };
+    match refspec {
+        RefSpec::Tag(tag) => refs
+            .tags
+            .get(tag.as_str())
+            .map(|&revision| Selection {
+                revision,
+                tag: Some(tag.to_string()),
+                routes: vec![Route::Ref(format!("refs/tags/{tag}"))],
+            })
+            .ok_or_else(|| format!("the remote has no tag `{tag}`")),
+        RefSpec::Branch(name) => branch(name),
+        RefSpec::DefaultBranch => refs
+            .default_branch
+            .as_deref()
+            .ok_or_else(|| "the remote does not name a default branch".to_string())
+            .and_then(branch),
+        RefSpec::Commit(commit) => git2::Oid::from_str(commit)
+            .map(|revision| Selection {
+                revision,
+                tag: None,
+                routes: vec![Route::Commit],
+            })
+            .map_err(|e| format!("invalid commit `{commit}`: {e}")),
+        RefSpec::Version(_) => Err("version requests are selected together".into()),
+    }
 }
 
 use petgraph::algo::tarjan_scc;
@@ -879,17 +996,17 @@ fn cycle_members(g: &DependencyGraph, start: petgraph::prelude::NodeIndex) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::{GitGroupKey, GitRequest, SyncOptions, checkout_group_requests};
+    use super::{GitGroupKey, GitRequest, SyncOptions, select_revision};
+    use crate::package::git::{RemoteRefs, Route};
     use crate::package::manifest::{PackageIdentifier, RefSpec, SourceSpec, UnresolvedDependency};
-    use crate::package::{integrity, lockfile};
+    use crate::package::lockfile;
     use crate::test_support::TempDir;
     use compiler::compile::config::PackageKind;
     use compiler::constants::{PACKAGE_SOURCE, PACKAGE_STORE};
-    use ecow::EcoString;
     use git2::{Oid, Repository, Signature};
     use std::ffi::OsString;
-    use std::path::Path;
-    use std::sync::{Mutex, OnceLock};
+    use std::path::{Path, PathBuf};
+    use std::sync::{Mutex, MutexGuard, OnceLock};
 
     fn commit_file(repo: &Repository, root: &Path, contents: &str) -> Oid {
         std::fs::write(root.join("package.toml"), contents).expect("write package");
@@ -914,7 +1031,7 @@ mod tests {
     fn tag(repo: &Repository, name: &str, oid: Oid) {
         let sig = Signature::now("Taro Test", "taro@example.com").expect("signature");
         let object = repo.find_object(oid, None).expect("object");
-        repo.tag(name, &object, &sig, name, false).expect("tag");
+        repo.tag(name, &object, &sig, name, true).expect("tag");
     }
 
     fn write_manifest(path: &Path, contents: &str) {
@@ -922,28 +1039,23 @@ mod tests {
         std::fs::write(path.join("package.toml"), contents).expect("manifest");
     }
 
-    fn tagged_repo(tags: &[&str]) -> (TempDir, Repository, Vec<Oid>) {
-        let root = TempDir::new("git");
-        let repo = Repository::init(&root).expect("repo");
-        let mut revisions = Vec::new();
-        for tag_name in tags {
-            let revision = commit_file(
-                &repo,
-                &root,
-                &format!(
-                    "[package]\nname = \"github.com/example/dep\"\nkind = \"library\"\n# {tag_name}\n"
-                ),
-            );
-            tag(&repo, tag_name, revision);
-            revisions.push(revision);
+    fn oid(byte: u8) -> Oid {
+        Oid::from_bytes(&[byte; 20]).expect("oid")
+    }
+
+    fn refs(tags: &[(&str, u8)]) -> RemoteRefs {
+        RemoteRefs {
+            tags: tags
+                .iter()
+                .map(|(name, byte)| (name.to_string(), oid(*byte)))
+                .collect(),
+            ..RemoteRefs::default()
         }
-        (root, repo, revisions)
     }
 
     fn key() -> GitGroupKey {
         GitGroupKey {
             package: PackageIdentifier("github.com/example/dep".into()),
-            canonical_url: EcoString::from("https://github.com/example/dep.git"),
         }
     }
 
@@ -951,11 +1063,10 @@ mod tests {
         arena: &'a internment::Arena<UnresolvedDependency>,
         refspec: RefSpec,
     ) -> GitRequest<'a> {
-        let key = key();
         let udep = arena.intern(UnresolvedDependency {
-            package: key.package,
+            package: key().package,
             source: SourceSpec::Git {
-                url: key.canonical_url,
+                transport: None,
                 refspec: refspec.clone(),
             },
         });
@@ -966,9 +1077,24 @@ mod tests {
         }
     }
 
-    fn env_lock() -> &'static Mutex<()> {
+    fn select(refs: &RemoteRefs, refspecs: &[RefSpec]) -> Result<super::Selection, String> {
+        let arena = internment::Arena::new();
+        let requests: Vec<_> = refspecs
+            .iter()
+            .map(|refspec| request(&arena, refspec.clone()))
+            .collect();
+        select_revision(refs, &key(), "https://github.com/example/dep.git", &requests)
+    }
+
+    fn version(req: &str) -> RefSpec {
+        RefSpec::Version(req.parse().expect("req"))
+    }
+
+    fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
     }
 
     struct CacheHomeGuard {
@@ -995,92 +1121,70 @@ mod tests {
 
     #[test]
     fn group_versions_select_highest_tag_satisfying_all_ranges() {
-        let (_root, repo, revisions) = tagged_repo(&["v1.0.0", "v1.1.0", "v1.2.0"]);
-        let arena = internment::Arena::new();
-        let requests = vec![
-            request(&arena, RefSpec::Version("^1.0".parse().expect("req"))),
-            request(
-                &arena,
-                RefSpec::Version(">=1.0.0, <1.2.0".parse().expect("req")),
-            ),
-        ];
-
-        let (revision, selector) =
-            checkout_group_requests(&repo, &key(), &requests).expect("compatible selection");
-
-        assert_eq!(revision, revisions[1]);
-        assert_eq!(
-            selector,
-            crate::package::manifest::Selector::Tag("v1.1.0".into())
-        );
+        let refs = refs(&[("v1.0.0", 1), ("v1.1.0", 2), ("v1.2.0", 3)]);
+        let selection = select(&refs, &[version("^1.0"), version(">=1.0.0, <1.2.0")])
+            .expect("compatible selection");
+        assert_eq!(selection.revision, oid(2));
+        assert_eq!(selection.tag.as_deref(), Some("v1.1.0"));
+        assert!(matches!(&selection.routes[0], Route::Ref(name) if name == "refs/tags/v1.1.0"));
     }
 
     #[test]
     fn group_versions_respect_zero_major_compatibility() {
-        let (_root, repo, revisions) = tagged_repo(&["v0.1.0", "v0.1.5", "v0.2.0"]);
-        let arena = internment::Arena::new();
-        let requests = vec![request(
-            &arena,
-            RefSpec::Version("^0.1.0".parse().expect("req")),
-        )];
-
-        let (revision, selector) =
-            checkout_group_requests(&repo, &key(), &requests).expect("zero-major selection");
-
-        assert_eq!(revision, revisions[1]);
-        assert_eq!(
-            selector,
-            crate::package::manifest::Selector::Tag("v0.1.5".into())
-        );
+        let refs = refs(&[("v0.1.0", 1), ("v0.1.5", 2), ("v0.2.0", 3)]);
+        let selection = select(&refs, &[version("^0.1.0")]).expect("zero-major selection");
+        assert_eq!(selection.revision, oid(2));
+        assert_eq!(selection.tag.as_deref(), Some("v0.1.5"));
     }
 
     #[test]
     fn group_versions_reject_incompatible_ranges() {
-        let (_root, repo, _revisions) = tagged_repo(&["v1.0.0", "v2.0.0"]);
-        let arena = internment::Arena::new();
-        let requests = vec![
-            request(&arena, RefSpec::Version("^1.0".parse().expect("req"))),
-            request(&arena, RefSpec::Version("=2.0.0".parse().expect("req"))),
-        ];
-
-        let err = checkout_group_requests(&repo, &key(), &requests)
+        let refs = refs(&[("v1.0.0", 1), ("v2.0.0", 2)]);
+        let err = select(&refs, &[version("^1.0"), version("=2.0.0")])
             .expect_err("incompatible ranges should fail");
+        assert!(err.contains("satisfies all requests"), "{err}");
+    }
 
-        assert!(err.contains("satisfies all requests"));
+    #[test]
+    fn both_tag_spellings_of_a_version_must_agree() {
+        let agreeing = refs(&[("1.2.0", 1), ("v1.2.0", 1)]);
+        let selection = select(&agreeing, &[version("^1")]).expect("same commit");
+        assert_eq!(selection.tag.as_deref(), Some("v1.2.0"));
+
+        let conflicting = refs(&[("1.2.0", 1), ("v1.2.0", 2)]);
+        let err = select(&conflicting, &[version("^1")]).expect_err("different commits");
+        assert!(err.contains("point at different commits"), "{err}");
     }
 
     #[test]
     fn fixed_selectors_must_resolve_to_same_revision() {
-        let (_root, repo, _revisions) = tagged_repo(&["v1.0.0", "v1.1.0"]);
-        let arena = internment::Arena::new();
-        let requests = vec![
-            request(&arena, RefSpec::Tag("v1.0.0".into())),
-            request(&arena, RefSpec::Tag("v1.1.0".into())),
-        ];
-
-        let err = checkout_group_requests(&repo, &key(), &requests)
-            .expect_err("different fixed revisions should fail");
-
-        assert!(err.contains("resolve to different revisions"));
+        let refs = refs(&[("v1.0.0", 1), ("v1.1.0", 2)]);
+        let err = select(
+            &refs,
+            &[RefSpec::Tag("v1.0.0".into()), RefSpec::Tag("v1.1.0".into())],
+        )
+        .expect_err("different fixed revisions should fail");
+        assert!(err.contains("resolve to different revisions"), "{err}");
     }
 
     #[test]
     fn fixed_and_version_selectors_can_coalesce_on_same_revision() {
-        let (_root, repo, revisions) = tagged_repo(&["v1.0.0", "v1.1.0"]);
-        let arena = internment::Arena::new();
-        let requests = vec![
-            request(&arena, RefSpec::Version("=1.0.0".parse().expect("req"))),
-            request(&arena, RefSpec::Tag("v1.0.0".into())),
-        ];
-
-        let (revision, selector) = checkout_group_requests(&repo, &key(), &requests)
+        let refs = refs(&[("v1.0.0", 1), ("v1.1.0", 2)]);
+        let selection = select(&refs, &[version("=1.0.0"), RefSpec::Tag("v1.0.0".into())])
             .expect("same revision should coalesce");
+        assert_eq!(selection.revision, oid(1));
+        assert_eq!(selection.tag.as_deref(), Some("v1.0.0"));
+    }
 
-        assert_eq!(revision, revisions[0]);
-        assert_eq!(
-            selector,
-            crate::package::manifest::Selector::Tag("v1.0.0".into())
-        );
+    #[test]
+    fn default_branch_follows_the_remote_head() {
+        let mut refs = refs(&[]);
+        refs.branches.insert("trunk".into(), oid(7));
+        refs.branches.insert("main".into(), oid(8));
+        refs.default_branch = Some("trunk".into());
+        let selection = select(&refs, &[RefSpec::DefaultBranch]).expect("default branch");
+        assert_eq!(selection.revision, oid(7));
+        assert_eq!(selection.tag, None);
     }
 
     #[test]
@@ -1157,64 +1261,66 @@ mod tests {
         );
     }
 
-    /// A Git dependency whose locked revision is already in the package store.
-    struct LockedGitFixture {
-        home: std::path::PathBuf,
-        root: std::path::PathBuf,
-        installed_manifest: std::path::PathBuf,
+    /// A local upstream repository tagged `v1.2.0`, and a root package that
+    /// fetches it through a `git` transport override.
+    struct GitFixture {
+        _workspace: TempDir,
+        _home_guard: CacheHomeGuard,
+        _env: MutexGuard<'static, ()>,
+        home: PathBuf,
+        root: PathBuf,
+        upstream: PathBuf,
+        revision: Oid,
     }
 
-    fn locked_git_fixture(workspace: &Path) -> LockedGitFixture {
+    const DEP_MANIFEST: &str =
+        "[package]\nname = \"github.com/example/dep\"\nversion = \"1.2.0\"\nkind = \"library\"\n";
+
+    fn git_fixture(label: &str, dep_manifest: &str) -> GitFixture {
+        let env = env_lock();
+        let workspace = TempDir::new(label);
         let home = workspace.join("home");
         let root = workspace.join("root");
-        let package_name = "github.com/example/dep";
-        let canonical_url = "https://github.com/example/dep.git";
-        let cache_path = home
-            .join(PACKAGE_STORE)
-            .join(lockfile::canonical_git_cache_key(
-                package_name,
-                canonical_url,
-            ));
-        std::fs::create_dir_all(&cache_path).expect("cache path");
-        let repo = Repository::init(&cache_path).expect("cache repo");
-        repo.remote("origin", canonical_url).expect("origin");
-        let revision = commit_file(
-            &repo,
-            &cache_path,
-            "[package]\nname = \"github.com/example/dep\"\nkind = \"library\"\n",
-        );
+        let upstream = workspace.join("upstream");
+        std::fs::create_dir_all(&upstream).expect("upstream");
+        let repo = Repository::init(&upstream).expect("upstream repo");
+        let revision = commit_file(&repo, &upstream, dep_manifest);
         tag(&repo, "v1.2.0", revision);
-        let tree_hash = integrity::hash_directory(&cache_path).expect("tree hash");
-
         write_manifest(
             &root,
-            "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"github.com/example/dep\" = \"^1.2\"\n",
+            &format!(
+                "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"github.com/example/dep\" = {{ version = \"^1.2\", git = \"{}\" }}\n",
+                upstream.display()
+            ),
         );
-
-        let mut lock = lockfile::LockFile::new();
-        lock.package.push(lockfile::LockPackage {
-            node: lockfile::node_from_git(package_name, canonical_url, &revision.to_string()),
-            name: package_name.into(),
-            kind: PackageKind::Library,
-            no_std_prelude: false,
-            source_type: lockfile::LockSourceType::Git,
-            url: Some(canonical_url.into()),
-            path: None,
-            requests: vec!["version:^1.2".into()],
-            revision: Some(revision.to_string()),
-            tree_hash: Some(tree_hash),
-            deps: Default::default(),
-        });
-        lockfile::write(&root.join("package.lock"), &lock).expect("lockfile");
-
-        let installed_manifest = home
-            .join(PACKAGE_SOURCE)
-            .join(format!("{package_name}-{revision}"))
-            .join("package.toml");
-        LockedGitFixture {
+        let home_guard = CacheHomeGuard::set(&home);
+        GitFixture {
+            _workspace: workspace,
+            _home_guard: home_guard,
+            _env: env,
             home,
             root,
-            installed_manifest,
+            upstream,
+            revision,
+        }
+    }
+
+    impl GitFixture {
+        fn installed_manifest(&self) -> PathBuf {
+            self.home
+                .join(PACKAGE_SOURCE)
+                .join(format!("github.com/example/dep-{}", self.revision))
+                .join("package.toml")
+        }
+
+        fn sync(&self, options: SyncOptions) -> bool {
+            super::sync_dependencies(self.root.clone(), options).is_ok()
+        }
+
+        fn lock(&self) -> lockfile::LockFile {
+            lockfile::load(&self.root.join("package.lock"))
+                .expect("lockfile")
+                .expect("lockfile exists")
         }
     }
 
@@ -1225,36 +1331,105 @@ mod tests {
     };
 
     #[test]
-    fn locked_sync_uses_cached_revision_without_fetching() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let workspace = TempDir::new("locked-cache");
-        let fixture = locked_git_fixture(&workspace);
-        let _home = CacheHomeGuard::set(&fixture.home);
-        let graph = match super::sync_dependencies(fixture.root, LOCKED) {
-            Ok(graph) => graph,
-            Err(_) => panic!("locked sync should succeed"),
-        };
+    fn fresh_syncs_lock_the_selected_tag() {
+        let fixture = git_fixture("fresh-sync", DEP_MANIFEST);
+        assert!(fixture.sync(SyncOptions::default()));
+        let lock = fixture.lock();
+        assert_eq!(lock.version, 3);
+        let entry = &lock.package[0];
+        assert_eq!(entry.revision, Some(fixture.revision.to_string()));
+        assert_eq!(entry.tag.as_deref(), Some("v1.2.0"));
+        assert_eq!(entry.version.as_deref(), Some("1.2.0"));
+        assert_eq!(entry.url.as_deref(), Some(fixture.upstream.to_str().unwrap()));
+        assert!(entry.tree_hash.as_deref().unwrap().starts_with("tree1:"));
+        assert!(fixture.installed_manifest().is_file());
+        assert!(fixture.sync(LOCKED), "the written lock is current");
+    }
 
-        assert_eq!(graph.ordered.len(), 2);
+    #[test]
+    fn locked_builds_never_touch_the_remote_or_the_store() {
+        let fixture = git_fixture("locked-offline", DEP_MANIFEST);
+        assert!(fixture.sync(SyncOptions::default()));
+        std::fs::remove_dir_all(&fixture.upstream).expect("remove upstream");
+        std::fs::remove_dir_all(fixture.home.join(PACKAGE_STORE)).expect("remove store");
+        assert!(
+            fixture.sync(LOCKED),
+            "a verified install needs neither the remote nor the package store"
+        );
+    }
+
+    #[test]
+    fn cold_locked_installs_fetch_the_locked_commit_after_its_tag_moves() {
+        let fixture = git_fixture("cold-locked", DEP_MANIFEST);
+        assert!(fixture.sync(SyncOptions::default()));
+        let original = std::fs::read_to_string(fixture.installed_manifest()).expect("installed");
+
+        // A fresh machine: no store and no installs. Upstream moved the tag.
+        std::fs::remove_dir_all(&fixture.home).expect("clear the cache");
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        let moved = commit_file(&repo, &fixture.upstream, &format!("{DEP_MANIFEST}# moved\n"));
+        tag(&repo, "v1.2.0", moved);
+
+        assert!(fixture.sync(LOCKED));
+        assert_eq!(
+            std::fs::read_to_string(fixture.installed_manifest()).expect("reinstalled"),
+            original,
+            "the locked commit is installed, not the moved tag"
+        );
+    }
+
+    #[test]
+    fn dependencies_must_be_the_package_they_are_requested_as() {
+        let fixture = git_fixture(
+            "renamed-dep",
+            "[package]\nname = \"github.com/example/other\"\nkind = \"library\"\n",
+        );
+        assert!(!fixture.sync(SyncOptions::default()));
+        assert!(!fixture.root.join("package.lock").exists());
+    }
+
+    #[test]
+    fn only_the_root_manifest_chooses_where_packages_come_from() {
+        let fixture = git_fixture("transitive-transport", DEP_MANIFEST);
+        let middle = fixture.root.parent().unwrap().join("middle");
+        write_manifest(
+            &middle,
+            &format!(
+                "[package]\nname = \"github.com/example/middle\"\nkind = \"library\"\n\n[require]\n\"github.com/example/dep\" = {{ version = \"^1.2\", git = \"{}\" }}\n",
+                fixture.upstream.display()
+            ),
+        );
+        write_manifest(
+            &fixture.root,
+            "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"github.com/example/middle\" = { path = \"../middle\" }\n",
+        );
+        assert!(!fixture.sync(SyncOptions::default()));
+    }
+
+    #[test]
+    fn outdated_lockfiles_are_regenerated_unless_locked() {
+        let fixture = git_fixture("outdated-lock", DEP_MANIFEST);
+        let lock_path = fixture.root.join("package.lock");
+        let v2 = "version = 2\ngenerated_by = \"taro 0.1.0\"\npackage = []\n";
+        std::fs::write(&lock_path, v2).expect("v2 lock");
+        assert!(!fixture.sync(LOCKED), "--locked cannot rewrite the lock");
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(fixture.lock().version, 3);
     }
 
     #[test]
     fn syncs_wait_for_the_package_cache_lock() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let workspace = TempDir::new("cache-lock");
-        let fixture = locked_git_fixture(&workspace);
-        let _home = CacheHomeGuard::set(&fixture.home);
+        let fixture = git_fixture("cache-lock", DEP_MANIFEST);
+        std::fs::create_dir_all(&fixture.home).expect("cache home");
 
         // Another process's sync holds the cache.
         let holder = std::fs::File::create(fixture.home.join("package-cache.lock"))
             .expect("cache lock file");
         holder.lock().expect("hold the cache lock");
         let root = fixture.root.clone();
-        let sync = std::thread::spawn(move || super::sync_dependencies(root, LOCKED).is_ok());
+        let sync = std::thread::spawn(move || {
+            super::sync_dependencies(root, SyncOptions::default()).is_ok()
+        });
         std::thread::sleep(std::time::Duration::from_millis(300));
         assert!(!sync.is_finished(), "a sync must wait for the cache lock");
         drop(holder);
@@ -1264,20 +1439,15 @@ mod tests {
     #[test]
     fn resyncing_leaves_installed_sources_in_place() {
         use std::os::unix::fs::MetadataExt;
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let workspace = TempDir::new("stable-install");
-        let fixture = locked_git_fixture(&workspace);
-        let _home = CacheHomeGuard::set(&fixture.home);
-        assert!(super::sync_dependencies(fixture.root.clone(), LOCKED).is_ok());
+        let fixture = git_fixture("stable-install", DEP_MANIFEST);
+        assert!(fixture.sync(SyncOptions::default()));
 
         // A build is reading the installed sources. Holding the file open
         // keeps its inode allocated, so a reinstall cannot reuse it.
-        let reading = std::fs::File::open(&fixture.installed_manifest).expect("installed sources");
-        assert!(super::sync_dependencies(fixture.root, LOCKED).is_ok());
+        let reading = std::fs::File::open(fixture.installed_manifest()).expect("installed sources");
+        assert!(fixture.sync(LOCKED));
         assert_eq!(
-            std::fs::metadata(&fixture.installed_manifest)
+            std::fs::metadata(fixture.installed_manifest())
                 .expect("still installed")
                 .ino(),
             reading.metadata().expect("open sources").ino(),
@@ -1287,22 +1457,15 @@ mod tests {
 
     #[test]
     fn damaged_installed_sources_are_replaced_whole() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let workspace = TempDir::new("damaged-install");
-        let fixture = locked_git_fixture(&workspace);
-        let _home = CacheHomeGuard::set(&fixture.home);
-        assert!(super::sync_dependencies(fixture.root.clone(), LOCKED).is_ok());
-        let original = std::fs::read_to_string(&fixture.installed_manifest).expect("installed");
+        let fixture = git_fixture("damaged-install", DEP_MANIFEST);
+        assert!(fixture.sync(SyncOptions::default()));
+        let installed = fixture.installed_manifest();
+        let original = std::fs::read_to_string(&installed).expect("installed");
 
-        std::fs::write(&fixture.installed_manifest, "damaged").expect("damage sources");
-        assert!(super::sync_dependencies(fixture.root, LOCKED).is_ok());
-        assert_eq!(
-            std::fs::read_to_string(&fixture.installed_manifest).expect("reinstalled"),
-            original
-        );
-        let parent = fixture.installed_manifest.parent().unwrap().parent().unwrap();
+        std::fs::write(&installed, "damaged").expect("damage sources");
+        assert!(fixture.sync(LOCKED));
+        assert_eq!(std::fs::read_to_string(&installed).expect("reinstalled"), original);
+        let parent = installed.parent().unwrap().parent().unwrap();
         let leftovers: Vec<_> = std::fs::read_dir(parent)
             .unwrap()
             .map(|entry| entry.unwrap().file_name())
