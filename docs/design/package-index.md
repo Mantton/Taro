@@ -6,8 +6,12 @@ the package index exists. It replaces the clone-every-dependency model described
 
 Status: approved design. Phases 1 and 2 (section 12) are implemented; phase 3 is not. Phase 2 reads an
 indexed release's dependency edges from its fetched manifest, verified against the index line, rather
-than from the index alone (section 7); this selects the same releases without backtracking, and moving
-the edges to the index so displaced candidates are never fetched is a follow-up.
+than from the index alone (section 7); this selects the same releases without backtracking. It does fetch
+candidates that a later constraint displaces, so if the root asks for `A ^1` and a transitive
+dependency later pins `A` to `1.2.0`, a missing `1.3.0` tag fails resolution even though the final graph
+is available. Taking edges from the index so displaced candidates are never fetched is a follow-up, and
+that case is its regression test. Phase 3's index CI must also reject package files that are not mode
+`100644`, which clients refuse.
 
 ## 1. Goals and Constraints
 

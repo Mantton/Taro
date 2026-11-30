@@ -2077,6 +2077,25 @@ mod tests {
     }
 
     #[test]
+    fn index_parents_that_are_not_directories_are_errors() {
+        let fixture = git_fixture("index-parent-file", &dep_manifest(DEP, "1.2.0"));
+        std::fs::create_dir_all(fixture.index.join("github.com")).unwrap();
+        std::fs::write(fixture.index.join("github.com/example"), "not a directory").unwrap();
+        commit_index(&Repository::open(&fixture.index).unwrap(), "parent file");
+        fixture.sync_fails_with(SyncOptions::default(), "github.com/example in the package index is not a directory");
+        assert!(!fixture.root.join("package.lock").exists());
+    }
+
+    #[test]
+    fn index_tree_hashes_are_full_digests() {
+        let fixture = git_fixture("index-short-hash", &dep_manifest(DEP, "1.2.0"));
+        let mut entry = fixture.describe("v1.2.0");
+        entry.tree_hash = "tree1:abc".into();
+        fixture.publish(&[entry]);
+        fixture.sync_fails_with(SyncOptions::default(), "has an invalid tree hash");
+    }
+
+    #[test]
     fn index_versions_must_name_their_tag() {
         let fixture = git_fixture("index-version-label", &dep_manifest(DEP, "1.2.0"));
         let mut entry = fixture.describe("v1.2.0");

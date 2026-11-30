@@ -89,8 +89,17 @@ impl Entry {
             return Err(format!("says the tag `{}` is version {version}", self.tag));
         }
         self.revision()?;
-        if !self.tree_hash.starts_with(&format!("{}:", tree::SCHEME)) {
-            return Err(format!("has an unsupported tree hash '{}'", self.tree_hash));
+        let digest = self
+            .tree_hash
+            .strip_prefix(tree::SCHEME)
+            .and_then(|rest| rest.strip_prefix(':'));
+        if !digest.is_some_and(|digest| {
+            digest.len() == 64
+                && digest
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        }) {
+            return Err(format!("has an invalid tree hash '{}'", self.tree_hash));
         }
         for dep in &self.deps {
             semver::VersionReq::parse(&dep.req).map_err(|e| {
@@ -248,20 +257,36 @@ impl Index {
     /// nothing at `path`. Anything else there is an error, never "absent".
     fn read_file(&self, path: &str) -> Result<Option<String>, String> {
         let unreadable = |e: git2::Error| format!("cannot read {path} in the package index: {e}");
-        let tree = self
+        let mut tree = self
             .repo
             .find_commit(self.head)
             .and_then(|commit| commit.tree())
             .map_err(unreadable)?;
-        let entry = match tree.get_path(Path::new(path)) {
-            Ok(entry) => entry,
-            Err(e) if e.code() == ErrorCode::NotFound => return Ok(None),
-            Err(e) => return Err(unreadable(e)),
+        // One component at a time: libgit2's path lookup also reports
+        // "not found" when a parent is a file, which must not read as absent.
+        let components: Vec<&str> = path.split('/').collect();
+        let (last, parents) = components.split_last().expect("split yields one component");
+        for (depth, name) in parents.iter().enumerate() {
+            let Some((id, kind)) = tree.get_name(name).map(|entry| (entry.id(), entry.kind()))
+            else {
+                return Ok(None);
+            };
+            if kind != Some(ObjectType::Tree) {
+                let prefix = components[..=depth].join("/");
+                return Err(format!("{prefix} in the package index is not a directory"));
+            }
+            tree = self.repo.find_tree(id).map_err(unreadable)?;
+        }
+        let Some((id, kind, mode)) = tree
+            .get_name(last)
+            .map(|entry| (entry.id(), entry.kind(), entry.filemode()))
+        else {
+            return Ok(None);
         };
-        if entry.kind() != Some(ObjectType::Blob) || entry.filemode() != 0o100644 {
+        if kind != Some(ObjectType::Blob) || mode != 0o100644 {
             return Err(format!("{path} in the package index is not a regular file"));
         }
-        let blob = self.repo.find_blob(entry.id()).map_err(unreadable)?;
+        let blob = self.repo.find_blob(id).map_err(unreadable)?;
         let text = std::str::from_utf8(blob.content())
             .map_err(|_| format!("{path} in the package index is not UTF-8"))?;
         Ok(Some(text.to_string()))
