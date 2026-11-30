@@ -29,7 +29,9 @@ fn syncs_print_a_json_report_and_unreachable_repositories_are_transient() {
     std::fs::create_dir_all(&index).unwrap();
     let empty = workspace.join("empty.git");
     git2::Repository::init_bare(&empty).unwrap();
-    let sync = |url: &std::path::Path| {
+    let sync = |url: &std::path::Path, tags: &str| {
+        let listing = workspace.join("tags.json");
+        std::fs::write(&listing, tags).unwrap();
         bot()
             .args(["sync", "--index"])
             .arg(&index)
@@ -43,17 +45,21 @@ fn syncs_print_a_json_report_and_unreachable_repositories_are_transient() {
                 "--url",
             ])
             .arg(url)
+            .arg("--tags")
+            .arg(&listing)
             .output()
             .unwrap()
     };
 
-    let output = sync(&empty);
+    let output = sync(&empty, "{}");
     assert_eq!(output.status.code(), Some(0));
     let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(report["outcome"], "rejected");
     assert!(report["messages"].as_array().is_some_and(|m| !m.is_empty()));
 
-    let output = sync(&workspace.join("missing.git"));
+    // A listed release the URL cannot serve is transient.
+    let release = format!(r#"{{"v1.0.0": "{}", "yank/v0.1.0": null}}"#, "1".repeat(40));
+    let output = sync(&workspace.join("missing.git"), &release);
     assert_eq!(output.status.code(), Some(75), "{output:?}");
     assert!(!output.stderr.is_empty());
 }

@@ -120,7 +120,9 @@ The repository's identity is checked by name and ID before the sync and by ID af
 and peeled commits) are listed through GitHub's API by the repository's ID, because renaming
 repositories needs different permissions from pushing tags: someone who can only rename could swap two
 names during a sync. Git fetches objects by name, and each release must be the commit the listing
-gives for its tag.
+gives for its tag. The listing is all or nothing: a repository with more than 5,000 tags is refused,
+and a partial or failed listing is retried, never used. A yank tag counts by name, whatever it points
+at; a release tag that does not point at a commit is refused, along with its other spelling.
 
 Maintainer blocks are applied and pushed before anything is read from the package's repository, so no
 upstream failure delays a takedown.

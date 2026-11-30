@@ -14,6 +14,10 @@ use std::{
     path::{Path, PathBuf},
 };
 
+/// A repository's tags: name to the commit it peels to, or None for a tag
+/// on anything else.
+pub type Tags = BTreeMap<String, Option<Oid>>;
+
 /// How much work one sync may do for a package. The next sync continues
 /// where it stopped.
 #[derive(Debug, Clone, Copy)]
@@ -179,17 +183,17 @@ struct Release {
 /// which GitHub reports as `repo`. Writes the package's index file when the
 /// outcome is [`Outcome::Changed`].
 ///
-/// `listed` is the repository's tags (name to peeled commit) as GitHub
-/// reports them for `repo.id`. The URL names the repository, which may
-/// briefly resolve elsewhere, so when `listed` is given it alone decides
-/// which releases and yanks exist; the URL only supplies objects, each
-/// checked against the commit listed for its tag.
+/// `tags` is the repository's complete tag listing as GitHub reports it for
+/// `repo.id`. The URL names the repository, which may briefly resolve
+/// elsewhere, so the listing alone decides which releases and yanks exist;
+/// the URL only supplies objects, each checked against the commit listed
+/// for its tag.
 pub fn sync_package(
     index_dir: &Path,
     package: &str,
     repo: &GitHubRepo,
     url: &str,
-    listed: Option<BTreeMap<String, Oid>>,
+    tags: &Tags,
     limits: Limits,
 ) -> Result<Report, Transient> {
     let started = std::time::Instant::now();
@@ -243,25 +247,13 @@ pub fn sync_package(
     let relative = loaded.relative.clone();
 
     let scratch = Scratch::new()?;
-    let listing = match listed {
-        Some(tags) => Ok(tags),
-        None => git::list_remote(&scratch.repo, url).map(|refs| refs.tags),
-    };
-    let tags = match listing {
-        Ok(tags) => tags,
-        Err(e) if flipped.is_empty() => return Err(Transient(e)),
-        Err(e) => {
-            return stop(&loaded, &flipped, messages, format!(
-                "the repository's tags could not be listed ({e}); request another sync for its releases"
-            ));
-        }
-    };
 
     // Release tags by version, and yank tags.
-    let mut by_version: BTreeMap<semver::Version, Vec<(String, Oid)>> = BTreeMap::new();
-    // `yank/<tag>` yanks the version indexed from exactly `<tag>`.
+    let mut by_version: BTreeMap<semver::Version, Vec<(String, Option<Oid>)>> = BTreeMap::new();
+    // `yank/<tag>` yanks the version indexed from exactly `<tag>`. Only the
+    // name counts: whatever it points at, a present yank tag is a yank.
     let mut yanks: Vec<&str> = Vec::new();
-    for (tag, commit) in &tags {
+    for (tag, commit) in tags {
         if let Some(released) = tag.strip_prefix("yank/") {
             yanks.push(released);
             continue;
@@ -286,6 +278,12 @@ pub fn sync_package(
     let mut releases = Vec::new();
     for (version, mut tags) in by_version {
         tags.sort();
+        if let Some((tag, _)) = tags.iter().find(|(_, commit)| commit.is_none()) {
+            messages.push(format!(
+                "`{tag}` does not point at a commit; version {version} is not indexed until it does"
+            ));
+            continue;
+        }
         if tags.iter().any(|(_, commit)| *commit != tags[0].1) {
             let names: Vec<_> = tags.iter().map(|(tag, _)| format!("`{tag}`")).collect();
             messages.push(format!(
@@ -299,7 +297,7 @@ pub fn sync_package(
         releases.push(Release {
             version,
             tag,
-            commit,
+            commit: commit.expect("checked above"),
         });
     }
 
@@ -320,6 +318,22 @@ pub fn sync_package(
             messages.push(format!(
                 "`{}` now points at {}; the index keeps {} for version {}",
                 release.tag, release.commit, entry.commit, entry.version
+            ));
+        }
+    }
+
+    // Yanks follow the complete tag listing, before any download can fail.
+    for (i, version) in indexed.iter().enumerate() {
+        let entry = &mut loaded.listing.entries[i];
+        // Blocked versions stay yanked whatever the tags say.
+        let yanked = yanks.contains(&entry.tag.as_str()) || is_blocked(version);
+        if entry.yanked != yanked {
+            entry.yanked = yanked;
+            flipped.push(i);
+            messages.push(format!(
+                "{} {}",
+                if yanked { "yanked" } else { "unyanked" },
+                entry.version
             ));
         }
     }
@@ -395,21 +409,6 @@ pub fn sync_package(
         }
     }
 
-    // Yanks follow the complete tag listing above.
-    for (i, version) in indexed.iter().enumerate() {
-        let entry = &mut loaded.listing.entries[i];
-        // Blocked versions stay yanked whatever the tags say.
-        let yanked = yanks.contains(&entry.tag.as_str()) || is_blocked(version);
-        if entry.yanked != yanked {
-            entry.yanked = yanked;
-            flipped.push(i);
-            messages.push(format!(
-                "{} {}",
-                if yanked { "yanked" } else { "unyanked" },
-                entry.version
-            ));
-        }
-    }
     for entry in &mut appended {
         if yanks.contains(&entry.tag.as_str()) {
             entry.yanked = true;
@@ -1066,7 +1065,7 @@ fn appended_only(old: &str, new: &str) -> Result<(), String> {
 mod tests {
     use super::{
         GitHubRepo, Limits, Outcome, Policy, Report, block_package, check_index, check_name,
-        sync_package,
+        Tags, sync_package,
     };
     use crate::{index, test_support::TempDir};
     use git2::{Oid, Repository, Signature};
@@ -1118,6 +1117,20 @@ mod tests {
         repo: GitHubRepo,
     }
 
+    /// The listing GitHub would give for the local repository at `path`
+    /// (the bot takes it by repository ID).
+    fn remote_tags(path: &str) -> Tags {
+        let repo = Repository::open(path).unwrap();
+        let tags = repo.references_glob("refs/tags/*").unwrap();
+        tags.map(|reference| {
+            let reference = reference.unwrap();
+            let tag = reference.name().unwrap().strip_prefix("refs/tags/").unwrap();
+            let commit = reference.peel_to_commit().ok().map(|commit| commit.id());
+            (tag.to_string(), commit)
+        })
+        .collect()
+    }
+
     fn fixture(label: &str) -> Fixture {
         let workspace = TempDir::new(label);
         let upstream = workspace.join("upstream");
@@ -1166,7 +1179,7 @@ mod tests {
                 PACKAGE,
                 &self.repo,
                 self.upstream.to_str().unwrap(),
-                None,
+                &remote_tags(self.upstream.to_str().unwrap()),
                 limits,
             )
             .expect("no transient failure")
@@ -1689,32 +1702,75 @@ mod tests {
     }
 
     #[test]
-    fn maintainer_blocks_apply_without_the_repository() {
-        let fixture = fixture("bot-block-offline");
-        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+    fn yanks_and_blocks_survive_a_failed_fetch() {
+        let fixture = fixture("bot-flip-then-fail");
+        let commit = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
         assert_eq!(fixture.sync().outcome, Outcome::Changed);
-        std::fs::write(fixture.index.join("blocked.txt"), format!("{PACKAGE} 1.0.0\n")).unwrap();
-
-        // The repository is gone: tag listing fails, but the block applies.
+        // The repository is unreachable, so fetching the new v2.0.0 fails.
         std::fs::remove_dir_all(&fixture.upstream).unwrap();
-        let report = fixture.sync();
+        let sync = |tags: &[&str]| {
+            let tags: Tags = tags.iter().map(|tag| (tag.to_string(), Some(commit))).collect();
+            sync_package(
+                &fixture.index,
+                PACKAGE,
+                &fixture.repo,
+                fixture.upstream.to_str().unwrap(),
+                &tags,
+                Limits::default(),
+            )
+        };
+
+        // A maintainer block is written before the failed download.
+        std::fs::write(fixture.index.join("blocked.txt"), format!("{PACKAGE} 1.0.0\n")).unwrap();
+        let report = sync(&["v1.0.0", "v2.0.0"]).unwrap();
         assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
-        assert!(mentions(&report, "could not be listed"), "{report:?}");
+        assert!(mentions(&report, "blocked"), "{report:?}");
+        assert!(mentions(&report, "request another sync for `v2.0.0`"), "{report:?}");
         assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
 
-        // Without a block, the same failure is transient: no author change
-        // (such as an unyank) happens without a complete tag listing.
+        // Lifting it unyanks, since the listing is complete.
         std::fs::write(fixture.index.join("blocked.txt"), "").unwrap();
-        let unreachable = sync_package(
+        sync(&["v1.0.0", "v2.0.0"]).unwrap();
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), false)]);
+
+        // So is an author's yank.
+        let report = sync(&["v1.0.0", "v2.0.0", "yank/v1.0.0"]).unwrap();
+        assert!(mentions(&report, "yanked 1.0.0"), "{report:?}");
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
+
+        // With nothing to write, the failure is transient.
+        assert!(sync(&["v1.0.0", "v2.0.0", "yank/v1.0.0"]).is_err());
+    }
+
+    #[test]
+    fn tags_on_other_objects_still_count_as_yanks_but_never_as_releases() {
+        let fixture = fixture("bot-unpeeled");
+        let commit = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        fixture.release("1.1.0", &manifest(PACKAGE, "1.1.0", ""));
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+        let tags: Tags = [
+            ("v1.0.0".to_string(), Some(commit)),
+            ("yank/v1.0.0".to_string(), None),
+            ("v2.0.0".to_string(), None),
+            ("2.0.0".to_string(), Some(commit)),
+        ]
+        .into_iter()
+        .collect();
+        let report = sync_package(
             &fixture.index,
             PACKAGE,
             &fixture.repo,
             fixture.upstream.to_str().unwrap(),
-            None,
+            &tags,
             Limits::default(),
-        );
-        assert!(unreachable.is_err());
-        assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
+        )
+        .unwrap();
+        assert!(mentions(&report, "`2.0.0` does not point at a commit")
+            || mentions(&report, "`v2.0.0` does not point at a commit"), "{report:?}");
+        // v1.1.0 is absent from the listing, so its tag is gone: unchanged.
+        let mut versions = fixture.versions();
+        versions.sort();
+        assert_eq!(versions, [("1.0.0".to_string(), true), ("1.1.0".to_string(), false)]);
     }
 
     #[test]
@@ -1850,7 +1906,7 @@ mod tests {
                 PACKAGE,
                 &fixture.repo,
                 &url,
-                None,
+                &remote_tags(fixture.upstream.to_str().unwrap()),
                 Limits {
                     fetch_bytes,
                     ..Limits::default()
@@ -1872,16 +1928,16 @@ mod tests {
         let fixture = fixture("bot-listed");
         let listed_commit = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
         let sync = |listed: &[(&str, Oid)]| {
-            let listed = listed
+            let listed: Tags = listed
                 .iter()
-                .map(|(tag, commit)| (tag.to_string(), *commit))
+                .map(|(tag, commit)| (tag.to_string(), Some(*commit)))
                 .collect();
             sync_package(
                 &fixture.index,
                 PACKAGE,
                 &fixture.repo,
                 fixture.upstream.to_str().unwrap(),
-                Some(listed),
+                &listed,
                 Limits::default(),
             )
             .unwrap()
@@ -1908,10 +1964,10 @@ mod tests {
         let second = fixture.release("v2.0.0", &manifest(PACKAGE, "2.0.0", ""));
         // Tags are examined newest first: v2.0.0 validates, then v1.5.0,
         // which the URL does not serve, fails to fetch.
-        let listed = [
-            ("v2.0.0".to_string(), second),
-            ("v1.5.0".to_string(), first),
-            ("v1.0.0".to_string(), first),
+        let listed: Tags = [
+            ("v2.0.0".to_string(), Some(second)),
+            ("v1.5.0".to_string(), Some(first)),
+            ("v1.0.0".to_string(), Some(first)),
         ]
         .into_iter()
         .collect();
@@ -1920,7 +1976,7 @@ mod tests {
             PACKAGE,
             &fixture.repo,
             fixture.upstream.to_str().unwrap(),
-            Some(listed),
+            &listed,
             Limits::default(),
         )
         .unwrap();
