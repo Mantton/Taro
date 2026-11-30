@@ -43,7 +43,7 @@ pub struct LockPackage {
 pub enum LockSourceType {
     Git,
     Path,
-    /// Resolved through the package index (not yet produced).
+    /// Resolved through the package index.
     Index,
 }
 
@@ -72,7 +72,7 @@ impl LockFile {
         requests: &[String],
     ) -> Option<&LockPackage> {
         self.package.iter().find(|entry| {
-            entry.source_type == LockSourceType::Git
+            matches!(entry.source_type, LockSourceType::Git | LockSourceType::Index)
                 && entry.name == name
                 && entry.url.as_deref() == Some(canonical_url)
                 && requests

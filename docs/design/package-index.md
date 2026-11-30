@@ -4,7 +4,7 @@ This document specifies how Taro packages are named, published, yanked, resolved
 the package index exists. It replaces the clone-every-dependency model described in
 [`docs/packages.md`](../packages.md) for public packages, and keeps direct Git for everything else.
 
-Status: approved design. Phase 1 (section 12) is implemented; phases 2 and 3 are not.
+Status: approved design. Phases 1 and 2 (section 12) are implemented; phase 3 is not.
 
 ## 1. Goals and Constraints
 
@@ -30,7 +30,7 @@ locked builds, keep working.
 
 ## 3. Index Repository
 
-The index lives in `taro-lang/index`:
+The index lives in [`Mantton/taro-index`](https://github.com/Mantton/taro-index) (`TARO_INDEX` overrides the URL):
 
 - Its default branch is protected: no force pushes or deletion. Only the sync bot and the maintainer
   can write. A CI check rejects any human pull request that changes or removes an existing line.

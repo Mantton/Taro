@@ -166,7 +166,7 @@ pub fn fetch_commit(
             Route::Ref(name) => name.clone(),
         };
         let refspec = format!("+{source}:{local}");
-        if let Err(error) = fetch(store, url, &refspec) {
+        if let Err(error) = fetch(store, url, &refspec, true) {
             failures.push(format!("{source}: {}", error.message()));
             continue;
         }
@@ -186,12 +186,19 @@ pub fn fetch_commit(
     ))
 }
 
-fn fetch(store: &Repository, url: &str, refspec: &str) -> Result<(), git2::Error> {
+/// Fetches `refspec` from `url` with the user's credentials, with only the
+/// newest commit when `shallow` (and the transport supports it).
+pub fn fetch(
+    store: &Repository,
+    url: &str,
+    refspec: &str,
+    shallow: bool,
+) -> Result<(), git2::Error> {
     let mut remote = store.remote_anonymous(url)?;
     let mut options = git2::FetchOptions::new();
     options.remote_callbacks(remote_callbacks());
     options.download_tags(git2::AutotagOption::None);
-    if !is_local(url) {
+    if shallow && !is_local(url) {
         options.depth(1);
     }
     remote.fetch(&[refspec], Some(&mut options), None)?;

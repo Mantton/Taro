@@ -2,7 +2,7 @@ use std::process::ExitStatus;
 
 use compiler::error::ReportedError;
 
-use crate::{Cli, CliCommand};
+use crate::{Cli, CliCommand, PackageCommand};
 
 mod bench;
 mod build;
@@ -98,6 +98,35 @@ pub fn handle(arguments: Cli) -> CommandResult {
                 );
                 ReportedError
             })?;
+        }
+        CliCommand::Package {
+            command:
+                PackageCommand::Describe {
+                    repository,
+                    name,
+                    tag,
+                    json,
+                },
+        } => {
+            let entry = git2::Repository::open(&repository)
+                .map_err(|e| format!("cannot open '{}': {e}", repository.display()))
+                .and_then(|repo| crate::package::index::describe(&repo, &name, &tag))
+                .map_err(|error| {
+                    eprintln!("error: {error}");
+                    ReportedError
+                })?;
+            if json {
+                let line = serde_json::to_string(&entry).map_err(|error| {
+                    eprintln!("error: cannot encode the index line: {error}");
+                    ReportedError
+                })?;
+                println!("{line}");
+            } else {
+                println!(
+                    "{} {} ({}) {}",
+                    name, entry.version, entry.commit, entry.tree_hash
+                );
+            }
         }
         CliCommand::Test(arguments) => return test::run(arguments),
     }

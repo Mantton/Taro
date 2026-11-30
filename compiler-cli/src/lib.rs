@@ -47,11 +47,35 @@ pub enum CliCommand {
     New(NewArgs),
     #[command(hide = true)]
     RuntimeManifest(RuntimeManifestArgs),
+    /// Package index tools, shared with the index's sync bot.
+    #[command(hide = true)]
+    Package {
+        #[command(subcommand)]
+        command: PackageCommand,
+    },
     #[command(hide = true)]
     TargetFacts {
         output: PathBuf,
         #[arg(long)]
         target: Option<String>,
+    },
+}
+
+#[derive(Subcommand, Clone, Debug)]
+pub enum PackageCommand {
+    /// Validate a release tag and print its package index line.
+    Describe {
+        /// The Git repository holding the release.
+        repository: PathBuf,
+        /// The package name the release must declare.
+        #[arg(long)]
+        name: String,
+        /// The release tag, such as `v1.2.0`.
+        #[arg(long)]
+        tag: String,
+        /// Print the index line as JSON.
+        #[arg(long)]
+        json: bool,
     },
 }
 
