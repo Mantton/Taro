@@ -18,6 +18,10 @@ use petgraph::algo::toposort;
 use rustc_hash::{FxHashMap, FxHashSet};
 use std::{collections::BTreeMap, path::PathBuf};
 
+/// Serializes syncs that share a package cache: Git fetches and checkouts in
+/// the package store, and installs of package sources.
+const CACHE_LOCK_FILE: &str = "package-cache.lock";
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SyncOptions {
     pub locked: bool,
@@ -75,6 +79,7 @@ pub fn sync_dependencies(
         expected_tree_hashes: Default::default(),
         installed_tree_hashes: Default::default(),
         warnings: Default::default(),
+        cache_lock: None,
     };
 
     let graph = actor.sync(root)?;
@@ -129,6 +134,7 @@ struct Actor<'arena> {
     expected_tree_hashes: FxHashMap<RPkg<'arena>, String>,
     installed_tree_hashes: FxHashMap<RPkg<'arena>, String>,
     warnings: FxHashSet<String>,
+    cache_lock: Option<std::fs::File>,
 }
 
 struct Arenas {
@@ -370,6 +376,7 @@ impl<'a> Actor<'a> {
         } else {
             self.lockfile.as_ref().and_then(|lock| {
                 lock.find_git_requests(&key.package.0, key.canonical_url.as_ref(), &request_strings)
+                    .cloned()
             })
         };
 
@@ -438,11 +445,12 @@ impl<'a> Actor<'a> {
     }
 
     fn ensure_package_cache(
-        &self,
+        &mut self,
         package: &PackageIdentifier,
         canonical_url: &str,
         required_revision: Option<git2::Oid>,
     ) -> Result<PathBuf, String> {
+        self.lock_cache()?;
         let store_root = cache_home()?.join(PACKAGE_STORE);
         std::fs::create_dir_all(&store_root).map_err(|e| {
             format!(
@@ -510,63 +518,99 @@ impl<'a> Actor<'a> {
     }
 
     fn install_dependencies(&mut self) -> CompileResult<()> {
-        for &selection in self.package_dependencies.keys() {
-            if let ResolvedSource::Git { revision, .. } = &selection.source {
-                let expected_hash = self.expected_tree_hashes.get(&selection).cloned();
-                let mut final_hash = None;
+        let selections: Vec<_> = self.package_dependencies.keys().copied().collect();
+        for selection in selections {
+            let ResolvedSource::Git { revision, .. } = &selection.source else {
+                continue;
+            };
+            let report = |error: String| {
+                eprintln!("error: {error}");
+                ReportedError
+            };
+            let expected_hash = self.expected_tree_hashes.get(&selection).cloned();
+            let destination = selection.path().map_err(report)?;
 
-                for attempt in 0..2 {
-                    let destination = git::install_revision(selection.as_ref().clone(), *revision)
-                        .map_err(|e| {
-                            eprintln!(
-                                "error: failed to install git revision for '{}': {}",
-                                selection.package.0, e
-                            );
-                            ReportedError
-                        })?;
-
-                    let actual_hash = integrity::hash_directory(&destination).map_err(|e| {
-                        eprintln!(
-                            "error: failed to compute integrity hash for '{}': {}",
-                            selection.package.0, e
-                        );
-                        ReportedError
-                    })?;
-
-                    if let Some(expected) = expected_hash.as_deref() {
-                        if actual_hash != expected {
-                            if attempt == 0 {
-                                eprintln!(
-                                    "warning: integrity mismatch for '{}' after install; retrying once",
-                                    selection.package.0
-                                );
-                                continue;
-                            }
-
-                            eprintln!(
-                                "error: integrity verification failed for '{}' (expected '{}', found '{}')",
-                                selection.package.0, expected, actual_hash
-                            );
-                            return Err(ReportedError);
-                        }
-                    }
-
-                    final_hash = Some(actual_hash);
-                    break;
+            // Installs are renamed into place whole and never rewritten, so an
+            // existing revision directory is complete. Reuse it unless it no
+            // longer matches the lock.
+            if destination.is_dir() {
+                let installed = integrity::hash_directory(&destination).map_err(|e| {
+                    report(format!(
+                        "failed to compute integrity hash for '{}': {}",
+                        selection.package.0, e
+                    ))
+                })?;
+                if expected_hash.as_deref().is_none_or(|expected| expected == installed) {
+                    self.installed_tree_hashes.insert(selection, installed);
+                    continue;
                 }
-
-                let Some(hash) = final_hash else {
-                    eprintln!(
-                        "error: failed to install '{}' with a verified hash",
-                        selection.package.0
-                    );
-                    return Err(ReportedError);
-                };
-
-                self.installed_tree_hashes.insert(selection, hash);
+                eprintln!(
+                    "warning: installed sources for '{}' do not match the lockfile; reinstalling",
+                    selection.package.0
+                );
             }
+
+            self.lock_cache().map_err(report)?;
+            let destination = git::install_revision(selection.as_ref().clone(), *revision)
+                .map_err(|e| {
+                    report(format!(
+                        "failed to install git revision for '{}': {}",
+                        selection.package.0, e
+                    ))
+                })?;
+            let actual_hash = integrity::hash_directory(&destination).map_err(|e| {
+                report(format!(
+                    "failed to compute integrity hash for '{}': {}",
+                    selection.package.0, e
+                ))
+            })?;
+            if let Some(expected) = expected_hash.as_deref()
+                && actual_hash != expected
+            {
+                return Err(report(format!(
+                    "integrity verification failed for '{}' (expected '{}', found '{}')",
+                    selection.package.0, expected, actual_hash
+                )));
+            }
+            self.installed_tree_hashes.insert(selection, actual_hash);
         }
 
+        Ok(())
+    }
+
+    /// Takes the cache-wide lock before the first read or write of the shared
+    /// package store and installed sources; it is released when sync ends.
+    fn lock_cache(&mut self) -> Result<(), String> {
+        if self.cache_lock.is_some() {
+            return Ok(());
+        }
+        let home = cache_home()?;
+        std::fs::create_dir_all(&home)
+            .map_err(|e| format!("failed to create package cache '{}': {}", home.display(), e))?;
+        let path = home.join(CACHE_LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("failed to open package cache lock '{}': {}", path.display(), e))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!("Waiting for the package cache lock at '{}'", path.display());
+                file.lock().map_err(|e| {
+                    format!("failed to lock package cache '{}': {}", path.display(), e)
+                })?;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!(
+                    "failed to lock package cache '{}': {}",
+                    path.display(),
+                    e
+                ));
+            }
+        }
+        self.cache_lock = Some(file);
         Ok(())
     }
 
@@ -840,7 +884,7 @@ mod tests {
     use crate::package::{integrity, lockfile};
     use crate::test_support::TempDir;
     use compiler::compile::config::PackageKind;
-    use compiler::constants::PACKAGE_STORE;
+    use compiler::constants::{PACKAGE_SOURCE, PACKAGE_STORE};
     use ecow::EcoString;
     use git2::{Oid, Repository, Signature};
     use std::ffi::OsString;
@@ -1113,12 +1157,14 @@ mod tests {
         );
     }
 
-    #[test]
-    fn locked_sync_uses_cached_revision_without_fetching() {
-        let _guard = env_lock()
-            .lock()
-            .unwrap_or_else(|poison| poison.into_inner());
-        let workspace = TempDir::new("locked-cache");
+    /// A Git dependency whose locked revision is already in the package store.
+    struct LockedGitFixture {
+        home: std::path::PathBuf,
+        root: std::path::PathBuf,
+        installed_manifest: std::path::PathBuf,
+    }
+
+    fn locked_git_fixture(workspace: &Path) -> LockedGitFixture {
         let home = workspace.join("home");
         let root = workspace.join("root");
         let package_name = "github.com/example/dep";
@@ -1161,20 +1207,108 @@ mod tests {
         });
         lockfile::write(&root.join("package.lock"), &lock).expect("lockfile");
 
-        let _home = CacheHomeGuard::set(&home);
-        let graph = match super::sync_dependencies(
+        let installed_manifest = home
+            .join(PACKAGE_SOURCE)
+            .join(format!("{package_name}-{revision}"))
+            .join("package.toml");
+        LockedGitFixture {
+            home,
             root,
-            SyncOptions {
-                locked: true,
-                update_lock: false,
-                strict_env: false,
-            },
-        ) {
+            installed_manifest,
+        }
+    }
+
+    const LOCKED: SyncOptions = SyncOptions {
+        locked: true,
+        update_lock: false,
+        strict_env: false,
+    };
+
+    #[test]
+    fn locked_sync_uses_cached_revision_without_fetching() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let workspace = TempDir::new("locked-cache");
+        let fixture = locked_git_fixture(&workspace);
+        let _home = CacheHomeGuard::set(&fixture.home);
+        let graph = match super::sync_dependencies(fixture.root, LOCKED) {
             Ok(graph) => graph,
             Err(_) => panic!("locked sync should succeed"),
         };
 
         assert_eq!(graph.ordered.len(), 2);
+    }
+
+    #[test]
+    fn syncs_wait_for_the_package_cache_lock() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let workspace = TempDir::new("cache-lock");
+        let fixture = locked_git_fixture(&workspace);
+        let _home = CacheHomeGuard::set(&fixture.home);
+
+        // Another process's sync holds the cache.
+        let holder = std::fs::File::create(fixture.home.join("package-cache.lock"))
+            .expect("cache lock file");
+        holder.lock().expect("hold the cache lock");
+        let root = fixture.root.clone();
+        let sync = std::thread::spawn(move || super::sync_dependencies(root, LOCKED).is_ok());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!sync.is_finished(), "a sync must wait for the cache lock");
+        drop(holder);
+        assert!(sync.join().expect("sync thread"), "the sync succeeds once the lock is free");
+    }
+
+    #[test]
+    fn resyncing_leaves_installed_sources_in_place() {
+        use std::os::unix::fs::MetadataExt;
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let workspace = TempDir::new("stable-install");
+        let fixture = locked_git_fixture(&workspace);
+        let _home = CacheHomeGuard::set(&fixture.home);
+        assert!(super::sync_dependencies(fixture.root.clone(), LOCKED).is_ok());
+
+        // A build is reading the installed sources. Holding the file open
+        // keeps its inode allocated, so a reinstall cannot reuse it.
+        let reading = std::fs::File::open(&fixture.installed_manifest).expect("installed sources");
+        assert!(super::sync_dependencies(fixture.root, LOCKED).is_ok());
+        assert_eq!(
+            std::fs::metadata(&fixture.installed_manifest)
+                .expect("still installed")
+                .ino(),
+            reading.metadata().expect("open sources").ino(),
+            "a resync must not replace sources that a build may be reading"
+        );
+    }
+
+    #[test]
+    fn damaged_installed_sources_are_replaced_whole() {
+        let _guard = env_lock()
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner());
+        let workspace = TempDir::new("damaged-install");
+        let fixture = locked_git_fixture(&workspace);
+        let _home = CacheHomeGuard::set(&fixture.home);
+        assert!(super::sync_dependencies(fixture.root.clone(), LOCKED).is_ok());
+        let original = std::fs::read_to_string(&fixture.installed_manifest).expect("installed");
+
+        std::fs::write(&fixture.installed_manifest, "damaged").expect("damage sources");
+        assert!(super::sync_dependencies(fixture.root, LOCKED).is_ok());
+        assert_eq!(
+            std::fs::read_to_string(&fixture.installed_manifest).expect("reinstalled"),
+            original
+        );
+        let parent = fixture.installed_manifest.parent().unwrap().parent().unwrap();
+        let leftovers: Vec<_> = std::fs::read_dir(parent)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .filter(|name| name.to_string_lossy().starts_with('.'))
+            .collect();
+        assert!(leftovers.is_empty(), "{leftovers:?}");
     }
 
     #[test]

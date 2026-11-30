@@ -83,6 +83,8 @@ and SSH remotes use your SSH agent.
 
 Locked Git revisions are reused from the local cache and fetched only when
 missing. Installed dependency contents are verified against their locked hash.
+Concurrent builds share the cache safely: dependency resolution holds a lock on
+it, and an installed revision is never rewritten while other builds read it.
 
 Path dependencies are allowed only in the root manifest; transitive path
 dependencies are rejected.

@@ -286,6 +286,8 @@ pub fn parse_tag_version(tag: &str) -> Option<semver::Version> {
     })
 }
 
+/// Installs `revision` as the package's source directory. The caller holds the
+/// package cache lock.
 pub fn install_revision(package: ResolvedPackage, revision: Oid) -> Result<PathBuf, String> {
     let canonical_url = match &package.source {
         crate::package::manifest::ResolvedSource::Git { url, .. } => canonicalize_git_url(url)?,
@@ -334,16 +336,28 @@ pub fn install_revision(package: ResolvedPackage, revision: Oid) -> Result<PathB
     repo.checkout_head(Some(&mut co))
         .map_err(|e| format!("failed to checkout tree: {}", e))?;
 
-    // Ensure destination exists and does not retain stale files between revisions.
-    if destination.exists() {
-        std::fs::remove_dir_all(&destination).map_err(|err| {
-            format!(
-                "failed to reset install location for {}: {}",
-                package.package.0, err
-            )
-        })?;
+    // Copy into a staging directory and rename it into place, so a revision
+    // directory only ever appears complete. Builds read installed sources
+    // without the cache lock, so an installed revision is never rewritten in
+    // place; a damaged one is swapped out whole.
+    let parent = destination
+        .parent()
+        .ok_or_else(|| format!("install location {:?} has no parent", destination))?;
+    let file_name = destination
+        .file_name()
+        .ok_or_else(|| format!("install location {:?} has no name", destination))?
+        .to_string_lossy()
+        .into_owned();
+    let staging = parent.join(format!(".{file_name}.installing"));
+    let stale = parent.join(format!(".{file_name}.stale"));
+    for leftover in [&staging, &stale] {
+        if leftover.exists() {
+            std::fs::remove_dir_all(leftover).map_err(|err| {
+                format!("failed to remove {:?} from an interrupted install: {}", leftover, err)
+            })?;
+        }
     }
-    std::fs::create_dir_all(&destination).map_err(|err| {
+    std::fs::create_dir_all(&staging).map_err(|err| {
         format!(
             "failed to create install location for {}: {}",
             package.package.0, err
@@ -354,18 +368,32 @@ pub fn install_revision(package: ResolvedPackage, revision: Oid) -> Result<PathB
     let mut options = fs_extra::dir::CopyOptions::new();
     options.overwrite = true;
     options.content_only = true;
-    fs_extra::dir::copy(workdir, &destination, &options).map_err(|err| {
+    fs_extra::dir::copy(workdir, &staging, &options).map_err(|err| {
         format!(
             "failed to copy directory from {:?} to {:?}: {}",
-            workdir, destination, err
+            workdir, staging, err
         )
     })?;
 
     // Remove any `.git` that may have been copied (extra safety)
-    let git_dir = destination.join(".git");
+    let git_dir = staging.join(".git");
     if git_dir.is_dir() {
         std::fs::remove_dir_all(&git_dir)
             .map_err(|err| format!("failed to remove .git at {:?}: {}", git_dir, err))?;
+    }
+
+    let replacing = destination.exists();
+    if replacing {
+        std::fs::rename(&destination, &stale).map_err(|err| {
+            format!("failed to retire {:?}: {}", destination, err)
+        })?;
+    }
+    std::fs::rename(&staging, &destination).map_err(|err| {
+        format!("failed to move {:?} into place: {}", staging, err)
+    })?;
+    if replacing {
+        std::fs::remove_dir_all(&stale)
+            .map_err(|err| format!("failed to remove {:?}: {}", stale, err))?;
     }
 
     Ok(destination)
