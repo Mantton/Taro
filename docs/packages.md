@@ -141,9 +141,16 @@ repository's GitHub ID on first publish; if the repository is later renamed or
 replaced, the package is frozen until a maintainer repairs it. Published
 versions never change, even if their tag is moved.
 
-To yank a version, push a tag `yank/v1.2.0` and run `taro publish --sync`.
-Clients stop selecting it but keep building lockfiles that use it. Deleting the
-tag and syncing again unyanks it.
+To yank a version, push a tag named `yank/` plus its release tag, such as
+`yank/v1.2.0`, and run `taro publish --sync`. Clients stop selecting it but
+keep building lockfiles that use it. Deleting the tag and syncing again
+unyanks it. The index maintainers can also block a version or a whole package
+(for example after a takedown request); a blocked version stays yanked
+whatever the tags say.
+
+A sync examines new tags newest first, so old version tags from before a
+repository used Taro never hold up new releases. It adds at most 32 versions
+at a time; run `taro publish --sync` again for the rest.
 
 ### The Cache
 

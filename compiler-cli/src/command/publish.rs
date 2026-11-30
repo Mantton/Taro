@@ -9,9 +9,12 @@ use compiler::{
     error::{CompileResult, ReportedError},
     package::{manifest::Manifest, utils::normalize_module_path},
 };
-use git2::Repository;
+use git2::{Oid, Repository};
 use std::path::Path;
-use taro_package::{git, sync::check_name};
+use taro_package::{
+    git,
+    sync::{check_name, dependency_published},
+};
 
 pub fn run(arguments: PublishArgs) -> CompileResult<()> {
     let fail = |message: String| {
@@ -25,7 +28,7 @@ pub fn run(arguments: PublishArgs) -> CompileResult<()> {
         None
     } else {
         let url = format!("https://{name}.git");
-        Some(check_release(&root, &name, &url).map_err(fail)?)
+        Some(check_release(&root, &name, &url, published_in_index).map_err(fail)?)
     };
     let index_repo = index_repository(&index::url()).map_err(fail)?;
 
@@ -89,10 +92,37 @@ pub struct Release {
     pub tree_hash: String,
 }
 
+/// Checks `deps` against a freshly refreshed copy of the package index, as
+/// the sync bot will.
+fn published_in_index(deps: &[index::Dependency]) -> Result<(), String> {
+    if deps.is_empty() {
+        return Ok(());
+    }
+    let index = index::Index::refresh(&index::url())?;
+    for dep in deps {
+        check_name(&dep.name).map_err(|e| format!("its dependency {e}"))?;
+        match index.versions(&dep.name)? {
+            Some(listing) => dependency_published(&listing, dep)?,
+            None => {
+                return Err(format!(
+                    "its dependency '{}' is not in the index; publish it first",
+                    dep.name
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Checks the release of the version in `root`'s manifest: its tag exists,
-/// passes the checks the sync bot applies, and is on `remote` at the same
-/// commit.
-pub fn check_release(root: &Path, name: &str, remote: &str) -> Result<Release, String> {
+/// passes the checks the sync bot applies (`deps_published` checks the
+/// dependencies against the index), and is on `remote` at the same commit.
+pub fn check_release(
+    root: &Path,
+    name: &str,
+    remote: &str,
+    deps_published: impl Fn(&[index::Dependency]) -> Result<(), String>,
+) -> Result<Release, String> {
     let manifest = Manifest::parse(&root.join(MANIFEST_FILE), &DiskSources)?;
     let version = manifest.package.version.clone().ok_or_else(|| {
         format!("{MANIFEST_FILE} has no `version`; add one, such as `version = \"0.1.0\"`")
@@ -105,24 +135,45 @@ pub fn check_release(root: &Path, name: &str, remote: &str) -> Result<Release, S
     if !at_root {
         return Err("a published package must be at the root of its repository".to_string());
     }
-    let tag = [format!("v{version}"), version.to_string()]
-        .into_iter()
-        .find(|tag| repo.find_reference(&format!("refs/tags/{tag}")).is_ok())
-        .ok_or_else(|| {
-            format!(
-                "there is no tag for version {version}; tag the release and push it: `git tag v{version} && git push origin v{version}`"
-            )
-        })?;
+    // Both spellings name the version; the bot refuses it if they disagree.
+    let spellings = [format!("v{version}"), version.to_string()];
+    let local: Vec<(&String, Oid)> = spellings
+        .iter()
+        .filter_map(|tag| {
+            let commit = repo
+                .find_reference(&format!("refs/tags/{tag}"))
+                .and_then(|reference| reference.peel_to_commit())
+                .ok()?;
+            Some((tag, commit.id()))
+        })
+        .collect();
+    let Some(&(tag, _)) = local.first() else {
+        return Err(format!(
+            "there is no tag for version {version}; tag the release and push it: `git tag v{version} && git push origin v{version}`"
+        ));
+    };
+    let tag = tag.clone();
+    if local.iter().any(|(_, commit)| *commit != local[0].1) {
+        return Err(format!(
+            "`{}` and `{}` point at different commits; delete one so the version names one release",
+            spellings[0], spellings[1]
+        ));
+    }
     let entry = index::describe(&repo, name, &tag)?;
     let commit = entry.revision()?;
+    deps_published(&entry.deps)?;
     let refs = git::list_remote(&repo, remote)?;
-    match refs.tags.get(&tag) {
-        Some(pushed) if *pushed == commit => {}
-        Some(pushed) => {
+    for other in &spellings {
+        if let Some(pushed) = refs.tags.get(other)
+            && *pushed != commit
+        {
             return Err(format!(
-                "`{tag}` is {pushed} on {remote} but {commit} here; the sync bot indexes the pushed tag"
+                "`{other}` is {pushed} on {remote} but this release is {commit}; the version must name one commit"
             ));
         }
+    }
+    match refs.tags.get(&tag) {
+        Some(_) => {}
         None => {
             return Err(format!(
                 "`{tag}` is not on {remote} yet; push it first: `git push origin {tag}`"
@@ -230,6 +281,10 @@ mod tests {
             .unwrap();
     }
 
+    fn no_deps(_: &[crate::package::index::Dependency]) -> Result<(), String> {
+        Ok(())
+    }
+
     const MANIFEST: &str =
         "[package]\nname = \"github.com/example/dep\"\nversion = \"1.2.0\"\nkind = \"library\"\n";
 
@@ -237,28 +292,65 @@ mod tests {
     fn releases_must_be_tagged_and_pushed() {
         let (_workspace, local, repo, remote) = setup("publish-release");
         let first = commit(&repo, &local, MANIFEST);
-        let missing = check_release(&local, NAME, &remote).unwrap_err();
+        let missing = check_release(&local, NAME, &remote, no_deps).unwrap_err();
         assert!(
             missing.contains("there is no tag for version 1.2.0"),
             "{missing}"
         );
 
         tag(&repo, "v1.2.0", first);
-        let unpushed = check_release(&local, NAME, &remote).unwrap_err();
+        let unpushed = check_release(&local, NAME, &remote, no_deps).unwrap_err();
         assert!(unpushed.contains("is not on"), "{unpushed}");
 
         push(&repo, &remote, "refs/tags/v1.2.0");
-        let release = check_release(&local, NAME, &remote).unwrap();
+        let release = check_release(&local, NAME, &remote, no_deps).unwrap();
         assert_eq!((release.tag.as_str(), release.commit), ("v1.2.0", first));
         assert!(release.tree_hash.starts_with("tree1:"));
 
         let second = commit(&repo, &local, &format!("{MANIFEST}# changed\n"));
         tag(&repo, "v1.2.0", second);
-        let moved = check_release(&local, NAME, &remote).unwrap_err();
+        let moved = check_release(&local, NAME, &remote, no_deps).unwrap_err();
         assert!(
-            moved.contains("the sync bot indexes the pushed tag"),
+            moved.contains("must name one commit"),
             "{moved}"
         );
+    }
+
+    #[test]
+    fn both_tag_spellings_must_agree() {
+        let (_workspace, local, repo, remote) = setup("publish-spellings");
+        let first = commit(&repo, &local, MANIFEST);
+        tag(&repo, "v1.2.0", first);
+        push(&repo, &remote, "refs/tags/v1.2.0");
+        let second = commit(&repo, &local, &format!("{MANIFEST}# other\n"));
+        // Only on the remote: the local check alone would pass.
+        tag(&repo, "1.2.0", second);
+        push(&repo, &remote, "refs/tags/1.2.0");
+        repo.find_reference("refs/tags/1.2.0").unwrap().delete().unwrap();
+        let error = check_release(&local, NAME, &remote, no_deps).unwrap_err();
+        assert!(error.contains("`1.2.0` is"), "{error}");
+
+        tag(&repo, "1.2.0", second);
+        let error = check_release(&local, NAME, &remote, no_deps).unwrap_err();
+        assert!(error.contains("point at different commits"), "{error}");
+    }
+
+    #[test]
+    fn dependencies_are_checked_against_the_index() {
+        let (_workspace, local, repo, remote) = setup("publish-deps");
+        let first = commit(
+            &repo,
+            &local,
+            &format!("{MANIFEST}\n[require]\n\"github.com/example/io\" = \"^1\"\n"),
+        );
+        tag(&repo, "v1.2.0", first);
+        push(&repo, &remote, "refs/tags/v1.2.0");
+        let error = check_release(&local, NAME, &remote, |deps| {
+            assert_eq!(deps[0].name, "github.com/example/io");
+            Err("its dependency 'github.com/example/io' is not in the index".into())
+        })
+        .unwrap_err();
+        assert!(error.contains("is not in the index"), "{error}");
     }
 
     #[test]
@@ -273,7 +365,7 @@ mod tests {
         );
         tag(&repo, "v1.2.0", first);
         push(&repo, &remote, "refs/tags/v1.2.0");
-        let error = check_release(&local, NAME, &remote).unwrap_err();
+        let error = check_release(&local, NAME, &remote, no_deps).unwrap_err();
         assert!(
             error.contains("is not a plain version requirement"),
             "{error}"
@@ -281,7 +373,7 @@ mod tests {
 
         let no_version = "[package]\nname = \"github.com/example/dep\"\nkind = \"library\"\n";
         commit(&repo, &local, no_version);
-        let error = check_release(&local, NAME, &remote).unwrap_err();
+        let error = check_release(&local, NAME, &remote, no_deps).unwrap_err();
         assert!(error.contains("has no `version`"), "{error}");
     }
 

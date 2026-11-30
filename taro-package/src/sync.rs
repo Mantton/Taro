@@ -4,20 +4,46 @@
 //! The bot never builds or runs package code. For one package it lists the
 //! repository's tags, fetches each new release tag shallowly, validates it
 //! with [`index::describe`] (the same code clients verify with), and appends
-//! its line. `yank/<tag>` tags set `yanked`. Existing lines never change
+//! its line, newest version first. `yank/<tag>` tags set `yanked`. Existing lines never change
 //! otherwise.
 
-use crate::{git, index};
+use crate::{git, index, tree};
 use git2::{ObjectType, Oid, Repository};
 use std::{
     collections::BTreeMap,
     path::{Path, PathBuf},
 };
 
-/// New versions one sync appends at most; the next sync continues.
-pub const MAX_NEW_VERSIONS: usize = 32;
-/// Bytes one release fetch may download.
-pub const MAX_FETCH_BYTES: usize = 64 << 20;
+/// How much work one sync may do for a package. The next sync continues
+/// where it stopped.
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    /// New versions one sync appends.
+    pub added: usize,
+    /// New release tags one sync examines, valid or not. Tags are examined
+    /// newest first, so old tags that never validate (such as tags from
+    /// before a repository used Taro) cannot hide new releases.
+    pub examined: usize,
+    /// Bytes one release fetch may download.
+    pub fetch_bytes: usize,
+    /// Files one release may contain.
+    pub files: usize,
+    /// Uncompressed bytes of one release's files, all of which are read to
+    /// hash it.
+    pub file_bytes: u64,
+}
+
+impl Default for Limits {
+    fn default() -> Limits {
+        Limits {
+            added: 32,
+            examined: 128,
+            fetch_bytes: 64 << 20,
+            files: 20_000,
+            file_bytes: 256 << 20,
+        }
+    }
+}
 
 /// The GitHub repository a package name currently resolves to.
 #[derive(Debug, Clone)]
@@ -153,6 +179,7 @@ pub fn sync_package(
     package: &str,
     repo: &GitHubRepo,
     url: &str,
+    limits: Limits,
 ) -> Result<Report, Transient> {
     let owner_repo = match check_name(package) {
         Ok(owner_repo) => owner_repo,
@@ -167,10 +194,9 @@ pub fn sync_package(
 
     let relative = index_path(package);
     let file = index_dir.join(&relative);
-    let existing_text = match std::fs::read_to_string(&file) {
-        Ok(text) => Some(text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-        Err(e) => return Err(Transient(format!("cannot read {relative}: {e}"))),
+    let existing_text = match read_package_file(index_dir, &relative) {
+        Ok(text) => text,
+        Err(e) => return Ok(Report::rejected(format!("{e}; a maintainer must repair the index"))),
     };
     let mut listing = match &existing_text {
         Some(text) => match index::parse_listing(&relative, text) {
@@ -205,18 +231,35 @@ pub fn sync_package(
         )));
     }
 
+    let blocked = read_blocked(index_dir).map_err(Transient)?;
+    if blocked.packages.iter().any(|name| name == package) {
+        return Ok(Report::rejected(format!(
+            "'{package}' is blocked by the index maintainers ({BLOCKED_FILE}); nothing is added, yanked or unyanked"
+        )));
+    }
+    let blocked_versions: Vec<&semver::Version> = blocked
+        .versions
+        .iter()
+        .filter(|(name, _)| name == package)
+        .map(|(_, version)| version)
+        .collect();
+    let is_blocked = |version: &semver::Version| {
+        blocked_versions
+            .iter()
+            .any(|blocked| release_key(blocked) == release_key(version))
+    };
+
     let scratch = Scratch::new()?;
     let refs = git::list_remote(&scratch.repo, url).map_err(Transient)?;
     let mut messages = Vec::new();
 
     // Release tags by version, and yank tags.
     let mut by_version: BTreeMap<semver::Version, Vec<(String, Oid)>> = BTreeMap::new();
-    let mut yanks: Vec<semver::Version> = Vec::new();
+    // `yank/<tag>` yanks the version indexed from exactly `<tag>`.
+    let mut yanks: Vec<&str> = Vec::new();
     for (tag, commit) in &refs.tags {
         if let Some(released) = tag.strip_prefix("yank/") {
-            if let Some(version) = git::parse_tag_version(released) {
-                yanks.push(release_key(&version));
-            }
+            yanks.push(released);
             continue;
         }
         if tag.contains('/') {
@@ -276,23 +319,40 @@ pub fn sync_package(
         }
     }
 
-    // New versions, oldest first.
-    let mut new: Vec<&Release> = releases
-        .iter()
-        .filter(|release| !indexed.contains(&release_key(&release.version)))
-        .collect();
-    new.sort_by(|a, b| a.version.cmp_precedence(&b.version));
-    if new.len() > MAX_NEW_VERSIONS {
-        messages.push(format!(
-            "{} new versions found; this sync adds the oldest {MAX_NEW_VERSIONS}, run another for the rest",
-            new.len()
-        ));
-        new.truncate(MAX_NEW_VERSIONS);
+    // New versions, newest first.
+    let mut new: Vec<&Release> = Vec::new();
+    for release in &releases {
+        if indexed.contains(&release_key(&release.version)) {
+            continue;
+        }
+        if is_blocked(&release.version) {
+            messages.push(format!(
+                "`{}` is not indexed: the index maintainers blocked version {}",
+                release.tag, release.version
+            ));
+            continue;
+        }
+        new.push(release);
     }
+    new.sort_by(|a, b| b.version.cmp_precedence(&a.version));
     let mut appended = Vec::new();
     let mut refused = 0;
-    for release in new {
-        match add_release(index_dir, package, repo, url, &scratch.repo, release)? {
+    for (examined, release) in new.iter().enumerate() {
+        if appended.len() == limits.added || examined == limits.examined {
+            let rest: Vec<String> = new[examined..]
+                .iter()
+                .take(8)
+                .map(|release| format!("`{}`", release.tag))
+                .collect();
+            messages.push(format!(
+                "{} older tags were not examined ({}{}); request another sync for them",
+                new.len() - examined,
+                rest.join(", "),
+                if new.len() - examined > rest.len() { ", ..." } else { "" }
+            ));
+            break;
+        }
+        match add_release(index_dir, package, repo, url, &scratch.repo, release, limits)? {
             Ok(entry) => {
                 messages.push(format!("added {} (`{}`)", entry.version, entry.tag));
                 appended.push(entry);
@@ -307,8 +367,9 @@ pub fn sync_package(
     // Yanks follow the complete tag listing above.
     let mut flipped = Vec::new();
     for (i, version) in indexed.iter().enumerate() {
-        let yanked = yanks.contains(version);
         let entry = &mut listing.entries[i];
+        // Blocked versions stay yanked whatever the tags say.
+        let yanked = yanks.contains(&entry.tag.as_str()) || is_blocked(version);
         if entry.yanked != yanked {
             entry.yanked = yanked;
             flipped.push(i);
@@ -320,10 +381,22 @@ pub fn sync_package(
         }
     }
     for entry in &mut appended {
-        let version = entry.version().map_err(Transient)?;
-        if yanks.contains(&release_key(&version)) {
+        if yanks.contains(&entry.tag.as_str()) {
             entry.yanked = true;
             messages.push(format!("yanked {}", entry.version));
+        }
+    }
+    let tags: Vec<&str> = listing
+        .entries
+        .iter()
+        .chain(&appended)
+        .map(|entry| entry.tag.as_str())
+        .collect();
+    for yank in &yanks {
+        if !tags.contains(yank) {
+            messages.push(format!(
+                "`yank/{yank}` names no indexed tag; to yank a version, tag `yank/<its release tag>`"
+            ));
         }
     }
 
@@ -350,7 +423,14 @@ pub fn sync_package(
         serde_json::to_string(entry).map_err(|e| Transient(format!("cannot encode a line: {e}")))
     };
     for i in flipped {
-        lines[listing.lines[i]] = encode(&listing.entries[i])?;
+        let number = listing.lines[i];
+        let Some(line) = flip_yanked(&lines[number], listing.entries[i].yanked) else {
+            return Ok(Report::rejected(format!(
+                "line {} of {relative} cannot change `yanked` without rewriting it; a maintainer must repair the file",
+                number + 1
+            )));
+        };
+        lines[number] = line;
     }
     for entry in &appended {
         lines.push(encode(entry)?);
@@ -383,6 +463,7 @@ fn add_release(
     url: &str,
     store: &Repository,
     release: &Release,
+    limits: Limits,
 ) -> Result<Result<index::Entry, String>, Transient> {
     let tag_ref = format!("refs/tags/{}", release.tag);
     if let Err(e) = git::fetch_limited(
@@ -390,12 +471,12 @@ fn add_release(
         url,
         &format!("+{tag_ref}:{tag_ref}"),
         true,
-        Some(MAX_FETCH_BYTES),
+        Some(limits.fetch_bytes),
     ) {
         if e.code() == git2::ErrorCode::User {
             return Ok(Err(format!(
                 "its commit is larger than {} MiB to download",
-                MAX_FETCH_BYTES >> 20
+                limits.fetch_bytes >> 20
             )));
         }
         return Err(Transient(format!("cannot fetch `{}`: {e}", release.tag)));
@@ -409,6 +490,9 @@ fn add_release(
         return Ok(Err(
             "the tag moved during the sync; request another sync".to_string()
         ));
+    }
+    if let Err(e) = check_size(store, fetched, limits) {
+        return Ok(Err(e));
     }
     let mut entry = match index::describe(store, package, &release.tag) {
         Ok(entry) => entry,
@@ -426,21 +510,150 @@ fn add_release(
     Ok(Ok(entry))
 }
 
+/// The maintainers' block list at the index root. Each line is a package
+/// name, which freezes the package, or a name and a version, which keeps that
+/// version yanked and never adds it. `#` starts a comment.
+pub const BLOCKED_FILE: &str = "blocked.txt";
+
+#[derive(Debug, Default)]
+pub struct Blocked {
+    pub packages: Vec<String>,
+    pub versions: Vec<(String, semver::Version)>,
+}
+
+pub fn parse_blocked(text: &str) -> Result<Blocked, String> {
+    let mut blocked = Blocked::default();
+    for (number, line) in text.lines().enumerate() {
+        let line = line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let location = format!("{BLOCKED_FILE}:{}", number + 1);
+        let mut words = line.split_whitespace();
+        let name = words.next().unwrap_or_default();
+        check_name(name).map_err(|e| format!("{location}: {e}"))?;
+        match (words.next(), words.next()) {
+            (None, _) => blocked.packages.push(name.to_string()),
+            (Some(version), None) => {
+                let version = semver::Version::parse(version)
+                    .map_err(|e| format!("{location}: '{version}' is not a version: {e}"))?;
+                blocked.versions.push((name.to_string(), version));
+            }
+            _ => {
+                return Err(format!(
+                    "{location}: write a package name, optionally followed by one version"
+                ));
+            }
+        }
+    }
+    Ok(blocked)
+}
+
+fn read_blocked(index_dir: &Path) -> Result<Blocked, String> {
+    match read_package_file(index_dir, BLOCKED_FILE)? {
+        Some(text) => parse_blocked(&text),
+        None => Ok(Blocked::default()),
+    }
+}
+
+/// `line` with only its `yanked` value changed to `yanked`, or `None` if
+/// that cannot be done without rewriting other text.
+fn flip_yanked(line: &str, yanked: bool) -> Option<String> {
+    let old = format!("\"yanked\":{}", !yanked);
+    if line.matches(&old).count() != 1 {
+        return None;
+    }
+    let flipped = line.replacen(&old, &format!("\"yanked\":{yanked}"), 1);
+    let parse = |text: &str| {
+        let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
+        let was = value.as_object_mut()?.remove("yanked")?.as_bool()?;
+        Some((value, was))
+    };
+    match (parse(line), parse(&flipped)) {
+        (Some((before, was)), Some((after, now)))
+            if before == after && was == !yanked && now == yanked =>
+        {
+            Some(flipped)
+        }
+        _ => None,
+    }
+}
+
+/// Reads the package file at `relative` (a checked package name plus
+/// `.json`) under `index_dir`, or `None` if there is none. Every component
+/// must be a real directory or regular file, never a symlink, so the read
+/// stays inside the index.
+fn read_package_file(index_dir: &Path, relative: &str) -> Result<Option<String>, String> {
+    let mut path = index_dir.to_path_buf();
+    let components: Vec<&str> = relative.split('/').collect();
+    for (i, component) in components.iter().enumerate() {
+        path.push(component);
+        let last = i + 1 == components.len();
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if last && meta.file_type().is_file() => {}
+            Ok(meta) if !last && meta.file_type().is_dir() => {}
+            Ok(_) => return Err(format!("{relative} is not a regular package file")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+            Err(e) => return Err(format!("cannot read {relative}: {e}")),
+        }
+    }
+    std::fs::read_to_string(&path)
+        .map(Some)
+        .map_err(|e| format!("cannot read {relative}: {e}"))
+}
+
+/// Checks a release's file count and size from object headers, before
+/// hashing reads every file.
+fn check_size(store: &Repository, commit: Oid, limits: Limits) -> Result<(), String> {
+    let entries = tree::entries(store, commit)?;
+    if entries.len() > limits.files {
+        return Err(format!(
+            "it has {} files; a release can have at most {}",
+            entries.len(),
+            limits.files
+        ));
+    }
+    let odb = store
+        .odb()
+        .map_err(|e| format!("cannot read its objects: {e}"))?;
+    let mut total: u64 = 0;
+    for entry in &entries {
+        let (size, _) = odb
+            .read_header(entry.blob)
+            .map_err(|e| format!("cannot read '{}': {e}", entry.path))?;
+        total = total.saturating_add(size as u64);
+        if total > limits.file_bytes {
+            return Err(format!(
+                "its files are larger than {} MiB",
+                limits.file_bytes >> 20
+            ));
+        }
+    }
+    Ok(())
+}
+
 /// A dependency must be an indexed package with a published, non-yanked
 /// version that satisfies it, so clients can resolve the release.
 fn check_dependency(index_dir: &Path, dep: &index::Dependency) -> Result<(), String> {
+    // The name becomes a path below, so it must be a package name first.
+    check_name(&dep.name).map_err(|e| format!("its dependency {e}"))?;
     let relative = index_path(&dep.name);
-    let text = match std::fs::read_to_string(index_dir.join(&relative)) {
-        Ok(text) => text,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Err(format!(
-                "its dependency '{}' is not in the index; publish it first",
-                dep.name
-            ));
-        }
-        Err(e) => return Err(format!("cannot read {relative}: {e}")),
+    let Some(text) = read_package_file(index_dir, &relative)? else {
+        return Err(format!(
+            "its dependency '{}' is not in the index; publish it first",
+            dep.name
+        ));
     };
     let listing = index::parse_listing(&relative, &text)?;
+    dependency_published(&listing, dep)
+}
+
+/// Whether `listing` has a published, non-yanked version satisfying `dep`,
+/// which the sync bot requires of every dependency.
+pub fn dependency_published(
+    listing: &index::Listing,
+    dep: &index::Dependency,
+) -> Result<(), String> {
     let req = semver::VersionReq::parse(&dep.req).map_err(|e| {
         format!(
             "its requirement '{}' on '{}' is invalid: {e}",
@@ -466,15 +679,50 @@ fn check_dependency(index_dir: &Path, dep: &index::Dependency) -> Result<(), Str
 /// read, each package keeps one `repo_id`, and, compared with `base`, lines
 /// are only appended or have `yanked` changed and no package file is
 /// removed. Returns the problems found.
-pub fn check_index(dir: &Path, base: Option<&str>) -> Result<Vec<String>, String> {
+///
+/// With [`Policy::Unchanged`], package files must also be identical to
+/// `base`: package data comes from the sync bot, so a pull request that
+/// changes it is a deliberate maintainer repair, not routine.
+pub fn check_index(
+    dir: &Path,
+    base: Option<&str>,
+    policy: Policy,
+) -> Result<Vec<String>, String> {
+    check_index_at(dir, "HEAD", base, policy)
+}
+
+/// [`check_index`] of the commit `head` instead of `HEAD`. Only Git objects
+/// are read, so a pull request's commit can be checked without checking out
+/// its files.
+pub fn check_index_at(
+    dir: &Path,
+    head: &str,
+    base: Option<&str>,
+    policy: Policy,
+) -> Result<Vec<String>, String> {
     let repo =
         Repository::open(dir).map_err(|e| format!("cannot open '{}': {e}", dir.display()))?;
     let head = repo
-        .head()
-        .and_then(|head| head.peel_to_tree())
-        .map_err(|e| format!("cannot read HEAD: {e}"))?;
+        .revparse_single(head)
+        .and_then(|object| object.peel_to_tree())
+        .map_err(|e| format!("cannot read {head}: {e}"))?;
     let files = package_files(&repo, &head)?;
     let mut problems = Vec::new();
+    if let Some(entry) = head.get_name(BLOCKED_FILE) {
+        let text = repo
+            .find_blob(entry.id())
+            .ok()
+            .filter(|_| entry.filemode() == 0o100644)
+            .and_then(|blob| String::from_utf8(blob.content().to_vec()).ok());
+        match text {
+            Some(text) => {
+                if let Err(e) = parse_blocked(&text) {
+                    problems.push(e);
+                }
+            }
+            None => problems.push(format!("{BLOCKED_FILE} must be a UTF-8 file with mode 100644")),
+        }
+    }
     for (path, file) in &files {
         let name = path.strip_suffix(".json").unwrap_or(path);
         if !path.ends_with(".json") || check_name(name).is_err() {
@@ -502,16 +750,42 @@ pub fn check_index(dir: &Path, base: Option<&str>) -> Result<Vec<String>, String
                 {
                     problems.push(format!("{path} lists more than one repo_id"));
                 }
+                for entry in &listing.entries {
+                    for dep in &entry.deps {
+                        if let Err(e) = check_name(&dep.name) {
+                            problems.push(format!(
+                                "{path}: version {} depends on {e}",
+                                entry.version
+                            ));
+                        }
+                    }
+                }
             }
             Err(e) => problems.push(e),
         }
+    }
+    if policy == Policy::Unchanged && base.is_none() {
+        return Err("checking that package files are unchanged needs a base".to_string());
     }
     if let Some(base) = base {
         let base_tree = repo
             .revparse_single(base)
             .and_then(|object| object.peel_to_tree())
             .map_err(|e| format!("cannot read the base {base}: {e}"))?;
-        for (path, old) in package_files(&repo, &base_tree)? {
+        let base_files = package_files(&repo, &base_tree)?;
+        if policy == Policy::Unchanged {
+            for (path, new) in &files {
+                let same = base_files
+                    .get(path)
+                    .is_some_and(|old| old.mode == new.mode && old.text == new.text);
+                if !same {
+                    problems.push(format!(
+                        "{path} changed; package files are written by the sync bot, and a maintainer repair must be merged deliberately"
+                    ));
+                }
+            }
+        }
+        for (path, old) in base_files {
             let Some(new) = files.get(&path) else {
                 problems.push(format!(
                     "{path} was removed; package files are never removed"
@@ -526,6 +800,15 @@ pub fn check_index(dir: &Path, base: Option<&str>) -> Result<Vec<String>, String
         }
     }
     Ok(problems)
+}
+
+/// What [`check_index`] allows package files to do relative to the base.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Policy {
+    /// Append lines and change `yanked`, as the sync bot does.
+    AppendOnly,
+    /// Nothing: no package file is added or changed.
+    Unchanged,
 }
 
 struct IndexFile {
@@ -614,7 +897,10 @@ fn appended_only(old: &str, new: &str) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{GitHubRepo, Outcome, Report, check_index, check_name, sync_package};
+    use super::{
+        GitHubRepo, Limits, Outcome, Policy, Report, check_index, check_name, flip_yanked,
+        sync_package,
+    };
     use crate::{index, test_support::TempDir};
     use git2::{Oid, Repository, Signature};
     use std::path::{Path, PathBuf};
@@ -704,11 +990,16 @@ mod tests {
         }
 
         fn sync(&self) -> Report {
+            self.sync_with(Limits::default())
+        }
+
+        fn sync_with(&self, limits: Limits) -> Report {
             sync_package(
                 &self.index,
                 PACKAGE,
                 &self.repo,
                 self.upstream.to_str().unwrap(),
+                limits,
             )
             .expect("no transient failure")
         }
@@ -771,18 +1062,18 @@ mod tests {
     }
 
     #[test]
-    fn first_syncs_append_releases_oldest_first_with_the_repo_id() {
+    fn first_syncs_append_releases_newest_first_with_the_repo_id() {
         let fixture = fixture("bot-first");
-        fixture.release("v1.1.0", &manifest(PACKAGE, "1.1.0", ""));
         fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        fixture.release("v1.1.0", &manifest(PACKAGE, "1.1.0", ""));
         let report = fixture.sync();
         assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
         let listing = fixture.listing();
         let versions: Vec<_> = listing.entries.iter().map(|e| e.version.as_str()).collect();
-        assert_eq!(versions, ["1.0.0", "1.1.0"]);
+        assert_eq!(versions, ["1.1.0", "1.0.0"]);
         assert!(listing.entries.iter().all(|e| e.repo_id == Some(7)));
         let expected = index::describe(&fixture.upstream(), PACKAGE, "v1.0.0").unwrap();
-        assert_eq!(listing.entries[0].tree_hash, expected.tree_hash);
+        assert_eq!(listing.entries[1].tree_hash, expected.tree_hash);
 
         let again = fixture.sync();
         assert_eq!(again.outcome, Outcome::NoOp, "{again:?}");
@@ -901,12 +1192,12 @@ mod tests {
         assert_eq!(yank.outcome, Outcome::Changed, "{yank:?}");
         assert_eq!(
             fixture.versions(),
-            [("1.0.0".to_string(), true), ("1.1.0".to_string(), false)]
+            [("1.1.0".to_string(), false), ("1.0.0".to_string(), true)]
         );
         let after = std::fs::read_to_string(fixture.file()).unwrap();
         assert_eq!(
-            after.lines().nth(1).unwrap(),
-            before[1],
+            after.lines().next().unwrap(),
+            before[0],
             "other lines are untouched"
         );
 
@@ -973,7 +1264,7 @@ mod tests {
                 ("github.com/example/io.json", format!("{line}\n")),
             ],
         );
-        assert_eq!(check_index(&dir, None).unwrap(), Vec::<String>::new());
+        assert_eq!(check_index(&dir, None, Policy::AppendOnly).unwrap(), Vec::<String>::new());
 
         let yanked = other_line("1.0.0", true);
         std::fs::write(
@@ -984,7 +1275,7 @@ mod tests {
         commit_all(&repo, "yank and append");
         let base = base.to_string();
         assert_eq!(
-            check_index(&dir, Some(&base)).unwrap(),
+            check_index(&dir, Some(&base), Policy::AppendOnly).unwrap(),
             Vec::<String>::new()
         );
     }
@@ -1025,7 +1316,7 @@ mod tests {
         std::fs::set_permissions(&exec, std::fs::Permissions::from_mode(0o755)).unwrap();
         commit_all(&repo, "bad");
 
-        let problems = check_index(&dir, Some(&base)).unwrap().join("\n");
+        let problems = check_index(&dir, Some(&base), Policy::AppendOnly).unwrap().join("\n");
         assert!(problems.contains("io.json: line 1 changed"), "{problems}");
         assert!(problems.contains("fs.json was removed"), "{problems}");
         assert!(
@@ -1033,5 +1324,190 @@ mod tests {
             "{problems}"
         );
         assert!(problems.contains("exec.json has mode 100755"), "{problems}");
+    }
+
+    #[test]
+    fn invalid_old_tags_never_hide_new_releases() {
+        // Tags from before the repository used Taro never validate. They
+        // are older than real releases, so newest-first examination reaches
+        // the release however many there are.
+        let fixture = fixture("bot-starve");
+        for minor in 0..5 {
+            fixture.release(&format!("v0.{minor}.0"), "not a manifest = \n");
+        }
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        let limits = Limits {
+            examined: 3,
+            ..Limits::default()
+        };
+        let report = fixture.sync_with(limits);
+        assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), false)]);
+        assert!(mentions(&report, "3 older tags were not examined"), "{report:?}");
+    }
+
+    #[test]
+    fn oversized_releases_are_refused_before_hashing() {
+        let fixture = fixture("bot-size");
+        std::fs::write(fixture.upstream.join("big.bin"), vec![0u8; 4096]).unwrap();
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        let bytes = fixture.sync_with(Limits {
+            file_bytes: 1024,
+            ..Limits::default()
+        });
+        assert_eq!(bytes.outcome, Outcome::Rejected, "{bytes:?}");
+        assert!(mentions(&bytes, "larger than"), "{bytes:?}");
+        let files = fixture.sync_with(Limits {
+            files: 1,
+            ..Limits::default()
+        });
+        assert!(mentions(&files, "it has 2 files"), "{files:?}");
+    }
+
+    #[test]
+    fn only_the_exact_yank_tag_yanks() {
+        let fixture = fixture("bot-yank-exact");
+        let commit = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+        fixture.tag("yank/1.0.0", commit);
+        let report = fixture.sync();
+        assert_eq!(report.outcome, Outcome::NoOp, "{report:?}");
+        assert!(mentions(&report, "`yank/1.0.0` names no indexed tag"), "{report:?}");
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), false)]);
+    }
+
+    #[test]
+    fn dependency_names_never_leave_the_index() {
+        let fixture = fixture("bot-dep-path");
+        // A file the bot must never read as a dependency's listing.
+        std::fs::write(
+            fixture.index.join("outside.json"),
+            other_line("1.0.0", false) + "\n",
+        )
+        .unwrap();
+        let require = "\n[require]\n\"github.com/../outside\" = \"^1\"\n";
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", require));
+        let report = fixture.sync();
+        assert_eq!(report.outcome, Outcome::Rejected, "{report:?}");
+        assert!(!fixture.file().exists());
+    }
+
+    #[test]
+    fn package_files_are_never_read_through_symlinks() {
+        let fixture = fixture("bot-symlink");
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        let outside = fixture.index.parent().unwrap().join("outside.json");
+        std::fs::write(&outside, other_line("1.0.0", false) + "\n").unwrap();
+        std::fs::create_dir_all(fixture.file().parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&outside, fixture.file()).unwrap();
+        let report = fixture.sync();
+        assert_eq!(report.outcome, Outcome::Rejected, "{report:?}");
+        assert!(mentions(&report, "is not a regular package file"), "{report:?}");
+    }
+
+    #[test]
+    fn pull_requests_may_not_change_package_files() {
+        let dir = TempDir::new("check-unchanged");
+        let (repo, base) = index_repo(
+            &dir,
+            &[("github.com/example/io.json", format!("{}\n", other_line("1.0.0", false)))],
+        );
+        let base = base.to_string();
+        std::fs::write(dir.join("README.md"), "docs only").unwrap();
+        commit_all(&repo, "docs");
+        assert_eq!(
+            check_index(&dir, Some(&base), Policy::Unchanged).unwrap(),
+            Vec::<String>::new()
+        );
+
+        // An unyank and a new package both pass the bot's append-only rule,
+        // but a pull request cannot make them.
+        std::fs::write(
+            dir.join("github.com/example/io.json"),
+            format!("{}\n", other_line("1.0.0", true)),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("github.com/example/fs.json"),
+            format!("{}\n", other_line("1.0.0", false)),
+        )
+        .unwrap();
+        commit_all(&repo, "data");
+        assert!(
+            check_index(&dir, Some(&base), Policy::AppendOnly)
+                .unwrap()
+                .is_empty()
+        );
+        let problems = check_index(&dir, Some(&base), Policy::Unchanged)
+            .unwrap()
+            .join("\n");
+        assert!(problems.contains("io.json changed"), "{problems}");
+        assert!(problems.contains("fs.json changed"), "{problems}");
+        assert!(check_index(&dir, None, Policy::Unchanged).is_err());
+    }
+
+    #[test]
+    fn index_checks_reject_malformed_dependency_names() {
+        let dir = TempDir::new("check-dep-name");
+        let mut entry: index::Entry =
+            serde_json::from_str(&other_line("1.0.0", false)).unwrap();
+        entry.deps.push(index::Dependency {
+            name: "github.com/../outside".into(),
+            req: "^1".into(),
+            alias: "outside".into(),
+        });
+        let line = serde_json::to_string(&entry).unwrap();
+        index_repo(&dir, &[("github.com/example/io.json", format!("{line}\n"))]);
+        let problems = check_index(&dir, None, Policy::AppendOnly)
+            .unwrap()
+            .join("\n");
+        assert!(problems.contains("depends on"), "{problems}");
+    }
+
+    #[test]
+    fn maintainers_can_block_packages_and_versions() {
+        let fixture = fixture("bot-blocked");
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+        fixture.release("v1.1.0", &manifest(PACKAGE, "1.1.0", ""));
+        let blocked = fixture.index.join("blocked.txt");
+
+        // A blocked version is yanked, stays yanked without a yank tag, and
+        // an unindexed one is never added.
+        std::fs::write(&blocked, format!("# takedowns\n{PACKAGE} 1.0.0\n{PACKAGE} 1.1.0\n")).unwrap();
+        let report = fixture.sync();
+        assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
+        assert!(mentions(&report, "blocked version 1.1.0"), "{report:?}");
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
+        assert_eq!(fixture.sync().outcome, Outcome::NoOp);
+
+        std::fs::write(&blocked, format!("{PACKAGE}\n")).unwrap();
+        let frozen = fixture.sync();
+        assert_eq!(frozen.outcome, Outcome::Rejected);
+        assert!(mentions(&frozen, "blocked by the index maintainers"), "{frozen:?}");
+    }
+
+    #[test]
+    fn yank_flips_change_only_the_flag() {
+        let line = r#"{"schema":1,"later":{"yanked":false},"yanked":false}"#;
+        // Two occurrences: the flip cannot tell which is the flag.
+        assert_eq!(flip_yanked(line, true), None);
+        let line = r#"{"schema":1,"note":"x",  "yanked":false}"#;
+        assert_eq!(
+            flip_yanked(line, true).unwrap(),
+            r#"{"schema":1,"note":"x",  "yanked":true}"#
+        );
+        assert_eq!(flip_yanked(line, false), None, "already unyanked");
+    }
+
+    #[test]
+    fn index_checks_validate_the_block_list() {
+        let dir = TempDir::new("check-blocked");
+        index_repo(&dir, &[("blocked.txt", "github.com/acme/x 1.0.0\nGitHub.com/Acme/y\n".into())]);
+        let problems = check_index(&dir, None, Policy::AppendOnly)
+            .unwrap()
+            .join("\n");
+        assert!(problems.contains("blocked.txt:2"), "{problems}");
+        assert!(!problems.contains("blocked.txt:1"), "{problems}");
     }
 }

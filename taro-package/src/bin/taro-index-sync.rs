@@ -2,19 +2,21 @@
 //!
 //! ```text
 //! taro-index-sync sync --index <dir> --package <name> --repo-id <id> --repo-name <owner/repo> [--url <git url>]
-//! taro-index-sync check --index <dir> [--base <commit>]
+//! taro-index-sync check --index <dir> [--head <commit>] [--base <commit>] [--unchanged]
 //! ```
 //!
 //! `sync` prints one JSON object, `{"outcome": "changed" | "noop" | "rejected",
 //! "messages": [...]}`, and exits 0; a failure worth retrying exits 75 with
-//! the reason on stderr. `check` prints each problem and exits 1 if any.
+//! the reason on stderr. `check` prints each problem and exits 1 if any;
+//! `--unchanged` also requires package files to equal the base's, for pull
+//! requests.
 
 use std::{collections::HashMap, path::PathBuf, process::ExitCode};
-use taro_package::sync::{self, GitHubRepo};
+use taro_package::sync::{self, GitHubRepo, Limits, Policy};
 
 const USAGE: &str = "usage:
   taro-index-sync sync --index <dir> --package <name> --repo-id <id> --repo-name <owner/repo> [--url <git url>]
-  taro-index-sync check --index <dir> [--base <commit>]";
+  taro-index-sync check --index <dir> [--head <commit>] [--base <commit>] [--unchanged]";
 const TRANSIENT: u8 = 75;
 
 fn main() -> ExitCode {
@@ -23,11 +25,16 @@ fn main() -> ExitCode {
         return usage("missing a command");
     };
     let mut flags = HashMap::new();
+    let mut unchanged = false;
     let mut rest = rest.iter();
     while let Some(flag) = rest.next() {
         let Some(name) = flag.strip_prefix("--") else {
             return usage(&format!("unexpected argument '{flag}'"));
         };
+        if name == "unchanged" && command == "check" {
+            unchanged = true;
+            continue;
+        }
         let Some(value) = rest.next() else {
             return usage(&format!("--{name} needs a value"));
         };
@@ -55,7 +62,7 @@ fn main() -> ExitCode {
                 return usage(&format!("unknown flag --{extra}"));
             }
             let repo = GitHubRepo { id, full_name };
-            match sync::sync_package(&index, &package, &repo, &url) {
+            match sync::sync_package(&index, &package, &repo, &url, Limits::default()) {
                 Ok(report) => {
                     let json = serde_json::json!({
                         "outcome": report.outcome.as_str(),
@@ -72,10 +79,16 @@ fn main() -> ExitCode {
         }
         "check" => {
             let base = take(&mut flags, "base");
+            let head = take(&mut flags, "head").unwrap_or_else(|| "HEAD".to_string());
             if let Some(extra) = flags.keys().next() {
                 return usage(&format!("unknown flag --{extra}"));
             }
-            match sync::check_index(&index, base.as_deref()) {
+            let policy = if unchanged {
+                Policy::Unchanged
+            } else {
+                Policy::AppendOnly
+            };
+            match sync::check_index_at(&index, &head, base.as_deref(), policy) {
                 Ok(problems) if problems.is_empty() => ExitCode::SUCCESS,
                 Ok(problems) => {
                     for problem in problems {

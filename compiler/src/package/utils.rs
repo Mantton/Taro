@@ -41,15 +41,21 @@ pub fn normalize_module_path(input: &str) -> Result<String, String> {
 
     parts[1] = parts[1].trim_end_matches(".git");
 
-    if !host
-        .chars()
-        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    if host.is_empty()
+        || host == "."
+        || host == ".."
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
     {
         return Err("invalid host segment".into());
     }
 
     for seg in &parts {
+        // Names become paths, so `.` and `..` would leave their directory.
         if seg.is_empty()
+            || *seg == "."
+            || *seg == ".."
             || !seg
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-' || c == '_')
@@ -205,7 +211,29 @@ pub fn get_package_name(input: &str) -> Result<EcoString, String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{cache_home_from, derive_git_url, infer_language_home_from_executable};
+    use super::{
+        cache_home_from, derive_git_url, infer_language_home_from_executable,
+        normalize_module_path,
+    };
+
+    #[test]
+    fn module_paths_cannot_contain_dot_segments() {
+        assert_eq!(
+            normalize_module_path("github.com/acme/http.rs").unwrap(),
+            "github.com/acme/http.rs"
+        );
+        for bad in [
+            "github.com/../x",
+            "github.com/acme/..",
+            "github.com/./x",
+            "github.com/acme/.",
+            "../acme/x",
+            "./acme/x",
+            "github.com/acme/...git",
+        ] {
+            assert!(normalize_module_path(bad).is_err(), "{bad}");
+        }
+    }
     use std::{ffi::OsString, path::PathBuf};
 
     fn variables(pairs: &[(&str, &str)]) -> impl Fn(&str) -> Option<OsString> {

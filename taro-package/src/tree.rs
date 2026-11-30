@@ -19,6 +19,10 @@ use unicode_normalization::UnicodeNormalization;
 pub const SCHEME: &str = "tree1";
 
 const REGULAR: &str = "100644";
+/// Directories a package may nest. Reading a tree recurses once per level,
+/// so a deeper one, which compresses to almost nothing, could exhaust the
+/// stack.
+const MAX_DEPTH: usize = 64;
 const EXECUTABLE: &str = "100755";
 
 /// One file of a package tree.
@@ -64,6 +68,11 @@ fn collect(
         check_component(name, &path)?;
         match item.filemode() {
             0o040000 => {
+                if path.matches('/').count() + 1 >= MAX_DEPTH {
+                    return Err(format!(
+                        "'{path}' is nested more than {MAX_DEPTH} directories deep"
+                    ));
+                }
                 let subtree = repo
                     .find_tree(item.id())
                     .map_err(|e| format!("cannot read directory '{path}': {e}"))?;
@@ -407,6 +416,35 @@ mod tests {
             let error = hash_commit(&repo, revision).unwrap_err();
             assert!(error.contains("not a safe package path"), "{name}: {error}");
         }
+    }
+
+    #[test]
+    fn deeply_nested_trees_are_rejected() {
+        // Nested trees compress to a few bytes each, so a remote can send
+        // one deep enough to overflow the stack; reading it must fail cleanly.
+        let (_dir, repo) = repo();
+        let blob = repo.blob(b"a").unwrap();
+        let mut tree = raw_tree(&repo, &[("100644", "leaf", blob)]);
+        for _ in 0..1_000 {
+            tree = raw_tree(&repo, &[("40000", "d", tree)]);
+        }
+        let signature = git2::Signature::now("Taro Test", "taro@example.com").unwrap();
+        let tree = repo.find_tree(tree).unwrap();
+        let revision = repo
+            .commit(None, &signature, &signature, "deep", &tree, &[])
+            .unwrap();
+        let error = hash_commit(&repo, revision).unwrap_err();
+        assert!(error.contains("directories deep"), "{error}");
+
+        let mut shallow = raw_tree(&repo, &[("100644", "leaf", blob)]);
+        for _ in 0..(MAX_DEPTH - 1) {
+            shallow = raw_tree(&repo, &[("40000", "d", shallow)]);
+        }
+        let tree = repo.find_tree(shallow).unwrap();
+        let revision = repo
+            .commit(None, &signature, &signature, "ok", &tree, &[])
+            .unwrap();
+        hash_commit(&repo, revision).expect("the deepest allowed tree");
     }
 
     fn raw_tree(repo: &Repository, entries: &[(&str, &str, Oid)]) -> Oid {

@@ -123,6 +123,11 @@ A push that succeeded but whose issue failed to close resolves as a no-op on the
   verified repository.
 - Authority is the same as for publishing: the ability to push tags to the repository. Yanks and
   unyanks get the same repository checks as appends.
+- Only `yank/<tag>` for the exact tag a version was indexed from counts; other spellings are reported
+  and ignored.
+- Maintainers override authors through `blocked.txt` in the index repository: a listed package is
+  frozen, and a listed version stays yanked and is never added. This is the takedown path; lines are
+  still never removed.
 
 ## 7. Resolution
 
