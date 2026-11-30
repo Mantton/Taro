@@ -4,14 +4,14 @@ This document specifies how Taro packages are named, published, yanked, resolved
 the package index exists. It replaces the clone-every-dependency model described in
 [`docs/packages.md`](../packages.md) for public packages, and keeps direct Git for everything else.
 
-Status: approved design. Phases 1 and 2 (section 12) are implemented; phase 3 is not. Phase 2 reads an
+Status: approved design. Phases 1–3 (section 12) are implemented. The sync bot is `taro-index-sync`
+(crate `taro-package`, which builds without LLVM), run by the index repository's workflows. Phase 2 reads an
 indexed release's dependency edges from its fetched manifest, verified against the index line, rather
 than from the index alone (section 7); this selects the same releases without backtracking. It does fetch
 candidates that a later constraint displaces, so if the root asks for `A ^1` and a transitive
 dependency later pins `A` to `1.2.0`, a missing `1.3.0` tag fails resolution even though the final graph
 is available. Taking edges from the index so displaced candidates are never fetched is a follow-up, and
-that case is its regression test. Phase 3's index CI must also reject package files that are not mode
-`100644`, which clients refuse.
+that case is its regression test.
 
 ## 1. Goals and Constraints
 
@@ -65,6 +65,9 @@ Tree rules, applied to indexed and direct-Git packages alike:
 
 - Reject submodules, every symlink (mode `120000`), unsafe paths (absolute, `..`, `.git`), and paths
   that collide under case folding or Unicode normalization.
+- Reject trees nested more than 64 directories deep, or naming more than a million files and
+  directories (or 256 MiB of paths). Shared subtrees let a small download name far more paths than it
+  stores, so these limits apply while the tree is read.
 
 Installation writes each blob's raw bytes with the mode from its tree entry. No checkout filters,
 line-ending conversion or `ident` expansion apply. The installed directory therefore hashes to the
@@ -105,6 +108,25 @@ For each package it:
    - `1.2.0` and `v1.2.0` do not point at different commits.
 4. Leaves an indexed version unchanged when its tag has moved, and reports that on the issue.
 
+New tags are examined newest first, so old version tags from before a repository used Taro never hold
+up new releases. One sync adds at most 32 versions and examines at most 128 tags in 240 seconds; it
+writes what it validated and the next sync continues. Each release is limited to 64 MiB downloaded,
+20,000 files and 256 MiB of file content before it is hashed.
+
+Every line the bot writes is the compact JSON encoding of its entry, fields in order, and the index
+check requires that of every line. A yank therefore changes exactly the `yanked` value.
+
+The repository's identity is checked by name and ID before the sync and by ID after it. The tags (names
+and peeled commits) are listed through GitHub's API by the repository's ID, because renaming
+repositories needs different permissions from pushing tags: someone who can only rename could swap two
+names during a sync. Git fetches objects by name, and each release must be the commit the listing
+gives for its tag. The listing is all or nothing: a repository with more than 5,000 tags is refused,
+and a partial or failed listing is retried, never used. A yank tag counts by name, whatever it points
+at; a release tag that does not point at a commit is refused, along with its other spelling.
+
+Maintainer blocks are applied and pushed before anything is read from the package's repository, so no
+upstream failure delays a takedown.
+
 Every sync issue ends in a terminal state:
 
 | Outcome | Action |
@@ -123,6 +145,11 @@ A push that succeeded but whose issue failed to close resolves as a no-op on the
   verified repository.
 - Authority is the same as for publishing: the ability to push tags to the repository. Yanks and
   unyanks get the same repository checks as appends.
+- Only `yank/<tag>` for the exact tag a version was indexed from counts; other spellings are reported
+  and ignored.
+- Maintainers override authors through `blocked.txt` in the index repository: a listed package is
+  frozen, and a listed version stays yanked and is never added. This is the takedown path; lines are
+  still never removed.
 
 ## 7. Resolution
 

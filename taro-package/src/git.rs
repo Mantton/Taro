@@ -2,8 +2,11 @@
 //! fetching single commits. Package sources are installed from Git objects by
 //! [`crate::package::tree`], never checked out.
 
-use crate::package::{lockfile::store_key, tree, utils::cache_home};
-use compiler::constants::PACKAGE_STORE;
+use crate::tree;
+use compiler::{
+    constants::PACKAGE_STORE,
+    package::{lockfile::store_key, utils::cache_home},
+};
 use git2::{Direction, Oid, Repository};
 use std::{collections::BTreeMap, path::Path};
 
@@ -132,7 +135,7 @@ pub fn list_remote(store: &Repository, url: &str) -> Result<RemoteRefs, String> 
     refs.default_branch = connection
         .default_branch()
         .ok()
-        .and_then(|name| name.as_str().map(str::to_string))
+        .and_then(|name| name.as_str().ok().map(str::to_string))
         .and_then(|name| name.strip_prefix("refs/heads/").map(str::to_string));
     Ok(refs)
 }
@@ -194,15 +197,82 @@ pub fn fetch(
     refspec: &str,
     shallow: bool,
 ) -> Result<(), git2::Error> {
-    let mut remote = store.remote_anonymous(url)?;
+    fetch_limited(store, url, refspec, shallow, None, None).map_err(|e| match e {
+        FetchError::Git(e) => e,
+        other => git2::Error::from_str(&other.to_string()),
+    })
+}
+
+/// Why [`fetch_limited`] failed.
+#[derive(Debug)]
+pub enum FetchError {
+    /// More than the allowed bytes arrived.
+    TooLarge,
+    /// The deadline passed during the download.
+    TimedOut,
+    Git(git2::Error),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::TooLarge => write!(f, "the download exceeded its size limit"),
+            FetchError::TimedOut => write!(f, "the download ran out of time"),
+            FetchError::Git(e) => e.fmt(f),
+        }
+    }
+}
+
+/// [`fetch`], aborting once more than `max_bytes` have been received or
+/// `deadline` has passed. libgit2 only checks between received chunks; its
+/// server timeouts bound a stalled connection.
+pub fn fetch_limited(
+    store: &Repository,
+    url: &str,
+    refspec: &str,
+    shallow: bool,
+    max_bytes: Option<usize>,
+    deadline: Option<std::time::Instant>,
+) -> Result<(), FetchError> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicU8, Ordering},
+    };
+    const TOO_LARGE: u8 = 1;
+    const TIMED_OUT: u8 = 2;
+    let stopped = Arc::new(AtomicU8::new(0));
+    let mut remote = store.remote_anonymous(url).map_err(FetchError::Git)?;
     let mut options = git2::FetchOptions::new();
-    options.remote_callbacks(remote_callbacks());
+    let mut callbacks = remote_callbacks();
+    if max_bytes.is_some() || deadline.is_some() {
+        let stopped = stopped.clone();
+        callbacks.transfer_progress(move |progress| {
+            let reason = if max_bytes.is_some_and(|max| progress.received_bytes() > max) {
+                TOO_LARGE
+            } else if deadline.is_some_and(|deadline| std::time::Instant::now() > deadline) {
+                TIMED_OUT
+            } else {
+                return true;
+            };
+            stopped.store(reason, Ordering::Relaxed);
+            false
+        });
+    }
+    options.remote_callbacks(callbacks);
     options.download_tags(git2::AutotagOption::None);
     if shallow && !is_local(url) {
         options.depth(1);
     }
-    remote.fetch(&[refspec], Some(&mut options), None)?;
-    remote.disconnect()
+    // libgit2 reports an abort from the callback as a generic callback
+    // error, so the flag says why it stopped.
+    if let Err(e) = remote.fetch(&[refspec], Some(&mut options), None) {
+        return Err(match stopped.load(Ordering::Relaxed) {
+            TOO_LARGE => FetchError::TooLarge,
+            TIMED_OUT => FetchError::TimedOut,
+            _ => FetchError::Git(e),
+        });
+    }
+    remote.disconnect().map_err(FetchError::Git)
 }
 
 /// Accepts `1.2.3` or `v1.2.3`.
@@ -324,6 +394,18 @@ mod tests {
         let parents: Vec<_> = parents.iter().collect();
         repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &parents)
             .unwrap()
+    }
+
+    #[test]
+    fn empty_remotes_list_no_refs() {
+        // git2 0.20 built a slice from the null pointer libgit2 returns for
+        // a remote with no refs, which aborts debug builds.
+        let workspace = TempDir::new("empty-remote");
+        let remote = workspace.join("remote.git");
+        Repository::init_bare(&remote).expect("remote");
+        let store = Repository::init_bare(workspace.join("store")).expect("store");
+        let refs = list_remote(&store, remote.to_str().unwrap()).expect("list");
+        assert!(refs.tags.is_empty() && refs.branches.is_empty());
     }
 
     #[test]

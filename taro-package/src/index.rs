@@ -3,13 +3,13 @@
 //! the package cache and only ever fast-forwards it. See
 //! `docs/design/package-index.md` sections 3 and 7.
 
-use crate::package::{git, tree, utils::cache_home};
+use crate::{git, tree};
 use compiler::{
     compile::source::DiskSources,
     constants::MANIFEST_FILE,
     package::{
         manifest::{Manifest, ManifestDependency},
-        utils::{get_package_name, normalize_module_path},
+        utils::{cache_home, get_package_name, normalize_module_path},
     },
 };
 use git2::{ErrorCode, ObjectType, Oid, Repository};
@@ -80,7 +80,7 @@ impl Entry {
     /// Checks a line read from the index. The version, its tag and (once
     /// fetched) the manifest must all name the same release, so a line can
     /// never present one release as another.
-    fn validate(&self) -> Result<semver::Version, String> {
+    pub fn validate(&self) -> Result<semver::Version, String> {
         let version = self.version()?;
         if !version.build.is_empty() {
             return Err(format!("has build metadata in its version '{version}'"));
@@ -120,9 +120,58 @@ impl Entry {
 #[derive(Debug, Clone)]
 pub struct Listing {
     pub entries: Vec<Entry>,
+    /// The 0-based line each entry was read from.
+    pub lines: Vec<usize>,
     /// Lines in a newer schema than this taro reads. They are skipped, so a
     /// new line format never breaks older clients.
     pub newer_schema: usize,
+}
+
+/// The highest schema this taro reads and writes.
+pub const fn schema() -> u32 {
+    SCHEMA
+}
+
+/// Parses an index file with the client's rules. `path` names it in errors.
+pub fn parse_listing(path: &str, text: &str) -> Result<Listing, String> {
+    let mut listing = Listing {
+        entries: Vec::new(),
+        lines: Vec::new(),
+        newer_schema: 0,
+    };
+    let mut seen: Vec<semver::Version> = Vec::new();
+    for (number, line) in text.lines().enumerate() {
+        if line.trim().is_empty() {
+            continue;
+        }
+        let location = format!("the package index line {path}:{}", number + 1);
+        let value: serde_json::Value =
+            serde_json::from_str(line).map_err(|e| format!("{location} is not valid JSON: {e}"))?;
+        let schema = value
+            .get("schema")
+            .and_then(serde_json::Value::as_u64)
+            .ok_or_else(|| format!("{location} has no schema"))?;
+        if schema > u64::from(SCHEMA) {
+            listing.newer_schema += 1;
+            continue;
+        }
+        if schema != u64::from(SCHEMA) {
+            return Err(format!("{location} uses unknown schema {schema}"));
+        }
+        let entry: Entry =
+            serde_json::from_value(value).map_err(|e| format!("{location} is invalid: {e}"))?;
+        let version = entry.validate().map_err(|e| format!("{location} {e}"))?;
+        if seen
+            .iter()
+            .any(|other| other.cmp_precedence(&version).is_eq())
+        {
+            return Err(format!("{location} lists version {version} again"));
+        }
+        seen.push(version);
+        listing.entries.push(entry);
+        listing.lines.push(number);
+    }
+    Ok(listing)
 }
 
 /// A local copy of the index, pinned at one state for the whole sync.
@@ -215,42 +264,7 @@ impl Index {
         let Some(text) = self.read_file(&path)? else {
             return Ok(None);
         };
-        let mut listing = Listing {
-            entries: Vec::new(),
-            newer_schema: 0,
-        };
-        let mut seen: Vec<semver::Version> = Vec::new();
-        for (number, line) in text.lines().enumerate() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            let location = format!("the package index line {path}:{}", number + 1);
-            let value: serde_json::Value = serde_json::from_str(line)
-                .map_err(|e| format!("{location} is not valid JSON: {e}"))?;
-            let schema = value
-                .get("schema")
-                .and_then(serde_json::Value::as_u64)
-                .ok_or_else(|| format!("{location} has no schema"))?;
-            if schema > u64::from(SCHEMA) {
-                listing.newer_schema += 1;
-                continue;
-            }
-            if schema != u64::from(SCHEMA) {
-                return Err(format!("{location} uses unknown schema {schema}"));
-            }
-            let entry: Entry =
-                serde_json::from_value(value).map_err(|e| format!("{location} is invalid: {e}"))?;
-            let version = entry.validate().map_err(|e| format!("{location} {e}"))?;
-            if seen
-                .iter()
-                .any(|other| other.cmp_precedence(&version).is_eq())
-            {
-                return Err(format!("{location} lists version {version} again"));
-            }
-            seen.push(version);
-            listing.entries.push(entry);
-        }
-        Ok(Some(listing))
+        parse_listing(&path, &text).map(Some)
     }
 
     /// The contents of the regular file at `path`, or `None` if there is
@@ -453,7 +467,7 @@ pub fn describe(repo: &Repository, name: &str, tag: &str) -> Result<Entry, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{Dependency, same_dependencies};
+    use super::{Dependency, Entry, same_dependencies};
 
     fn dep(name: &str, req: &str, alias: &str) -> Dependency {
         Dependency {
@@ -483,5 +497,27 @@ mod tests {
             &[dep("github.com/acme/io", "not a req", "io")],
             &[io.clone()]
         ));
+    }
+
+    /// Published lines must be exactly this encoding (the index check and
+    /// the sync bot both require it), so changing it breaks every index.
+    #[test]
+    fn the_line_encoding_never_changes() {
+        let entry = Entry {
+            schema: 1,
+            version: "1.2.0".into(),
+            tag: "v1.2.0".into(),
+            commit: "c".repeat(40),
+            tree_hash: "tree1:ab".into(),
+            deps: vec![dep("github.com/acme/io", "^0.3", "io")],
+            repo_id: Some(123),
+            yanked: false,
+        };
+        let line = format!(
+            r#"{{"schema":1,"version":"1.2.0","tag":"v1.2.0","commit":"{}","tree_hash":"tree1:ab","deps":[{{"name":"github.com/acme/io","req":"^0.3","alias":"io"}}],"repo_id":123,"yanked":false}}"#,
+            "c".repeat(40)
+        );
+        assert_eq!(serde_json::to_string(&entry).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Entry>(&line).unwrap(), entry);
     }
 }
