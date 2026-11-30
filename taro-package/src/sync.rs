@@ -276,12 +276,15 @@ pub fn sync_package(
             .push((tag.clone(), *commit));
     }
     let mut releases = Vec::new();
+    // Versions whose tags cannot be released as they stand.
+    let mut unusable = Vec::new();
     for (version, mut tags) in by_version {
         tags.sort();
         if let Some((tag, _)) = tags.iter().find(|(_, commit)| commit.is_none()) {
             messages.push(format!(
                 "`{tag}` does not point at a commit; version {version} is not indexed until it does"
             ));
+            unusable.push(version);
             continue;
         }
         if tags.iter().any(|(_, commit)| *commit != tags[0].1) {
@@ -290,6 +293,7 @@ pub fn sync_package(
                 "{} name version {version} but point at different commits; it is not indexed until they agree",
                 names.join(" and ")
             ));
+            unusable.push(version);
             continue;
         }
         // Prefer the `v` spelling, as clients do.
@@ -355,7 +359,12 @@ pub fn sync_package(
     }
     new.sort_by(|a, b| b.version.cmp_precedence(&a.version));
     let mut appended = Vec::new();
-    let mut refused = 0;
+    // A new version that cannot be indexed is a refusal, so the request
+    // does not close as up to date.
+    let mut refused = unusable
+        .iter()
+        .filter(|version| !indexed.contains(&release_key(version)))
+        .count();
     for (examined, release) in new.iter().enumerate() {
         let left = new.len() - examined;
         let listed: Vec<String> = new[examined..]
@@ -1995,5 +2004,32 @@ mod tests {
         assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
         assert!(mentions(&report, "does not point at a commit"), "{report:?}");
         assert_eq!(fixture.versions(), [("1.0.0".to_string(), false)]);
+    }
+
+    #[test]
+    fn unusable_new_versions_are_refusals_not_noops() {
+        let fixture = fixture("bot-unusable-new");
+        let commit = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+        let sync = |tags: &[(&str, Option<Oid>)]| {
+            let tags: Tags = tags.iter().map(|(tag, commit)| (tag.to_string(), *commit)).collect();
+            sync_package(
+                &fixture.index,
+                PACKAGE,
+                &fixture.repo,
+                fixture.upstream.to_str().unwrap(),
+                &tags,
+                Limits::default(),
+            )
+            .unwrap()
+        };
+        let tree = sync(&[("v1.0.0", Some(commit)), ("v2.0.0", None)]);
+        assert_eq!(tree.outcome, Outcome::Rejected, "{tree:?}");
+        let other = fixture.release("2.0.0", &manifest(PACKAGE, "2.0.0", ""));
+        let split = sync(&[("v1.0.0", Some(commit)), ("v2.0.0", Some(commit)), ("2.0.0", Some(other))]);
+        assert_eq!(split.outcome, Outcome::Rejected, "{split:?}");
+        // The same problems on an indexed version change nothing.
+        let indexed = sync(&[("v1.0.0", Some(commit)), ("1.0.0", None)]);
+        assert_eq!(indexed.outcome, Outcome::NoOp, "{indexed:?}");
     }
 }
