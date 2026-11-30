@@ -63,7 +63,8 @@ reachable request. Incompatible requests fail instead of installing multiple
 versions of the same package source.
 
 `package.lock` records resolved revisions, content hashes, dependency tree
-hashes, and the requests satisfied by each package.
+hashes, and the requests satisfied by each package. Path dependencies are
+recorded relative to the lockfile, so a committed lock works in any checkout.
 
 - `--locked` requires an existing up-to-date lockfile and never rewrites it.
 - `--update-lock` resolves current requests and refreshes the lockfile.

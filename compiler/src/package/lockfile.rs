@@ -1,6 +1,6 @@
 use crate::compile::config::PackageKind;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, os::unix::ffi::OsStrExt, path::Path};
+use std::{collections::BTreeMap, path::Path};
 
 pub const LOCKFILE_VERSION: u32 = 2;
 
@@ -118,12 +118,38 @@ pub fn equivalent(a: &LockFile, b: &LockFile) -> bool {
     a.clone().normalized() == b.clone().normalized()
 }
 
-pub fn node_from_path(name: &str, abs_path: &Path) -> String {
+/// A path dependency's location as the lock records it: relative to the
+/// lockfile's directory with `/` separators, so a committed lock stays valid
+/// wherever the checkout lives. Both paths must be canonical.
+pub fn lock_relative_path(lock_dir: &Path, abs_path: &Path) -> String {
+    let base: Vec<_> = lock_dir.components().collect();
+    let target: Vec<_> = abs_path.components().collect();
+    let common = base
+        .iter()
+        .zip(&target)
+        .take_while(|(base, target)| base == target)
+        .count();
+    let parts: Vec<String> = std::iter::repeat_n("..".to_string(), base.len() - common)
+        .chain(
+            target[common..]
+                .iter()
+                .map(|part| part.as_os_str().to_string_lossy().into_owned()),
+        )
+        .collect();
+    if parts.is_empty() {
+        ".".into()
+    } else {
+        parts.join("/")
+    }
+}
+
+/// `relative_path` is the dependency's [`lock_relative_path`].
+pub fn node_from_path(name: &str, relative_path: &str) -> String {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"path\0");
     hasher.update(name.as_bytes());
     hasher.update(b"\0");
-    hasher.update(abs_path.as_os_str().as_bytes());
+    hasher.update(relative_path.as_bytes());
     short_hash(&hasher.finalize())
 }
 
@@ -153,10 +179,19 @@ fn short_hash(value: &blake3::Hash) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LockFile, LockPackage, LockSourceType, equivalent, write};
+    use super::{LockFile, LockPackage, LockSourceType, equivalent, lock_relative_path, write};
     use crate::compile::config::PackageKind;
     use crate::test_support::TempDir;
-    use std::collections::BTreeMap;
+    use std::{collections::BTreeMap, path::Path};
+
+    #[test]
+    fn path_dependencies_are_recorded_relative_to_the_lockfile() {
+        let root = Path::new("/work/app");
+        assert_eq!(lock_relative_path(root, Path::new("/work/dep")), "../dep");
+        assert_eq!(lock_relative_path(root, Path::new("/work/app/vendor/dep")), "vendor/dep");
+        assert_eq!(lock_relative_path(root, Path::new("/other/dep")), "../../other/dep");
+        assert_eq!(lock_relative_path(root, root), ".");
+    }
 
     #[test]
     fn lockfile_round_trip_preserves_semantics() {
