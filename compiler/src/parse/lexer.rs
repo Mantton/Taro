@@ -189,14 +189,18 @@ pub(crate) fn tokenize_file(
 
     let lexer = Lexer::new(source.text(), file);
     dcx.record_source(file, source);
+    if mode == SyntaxMode::Recover {
+        let (file, errors) = lexer.tokenize_recovering();
+        for err in errors {
+            dcx.emit_error(format!("lexer error: {}", err.value), Some(err.span));
+        }
+        return Ok(file);
+    }
     match lexer.tokenize() {
         Ok(file) => Ok(file),
         Err(err) => {
             let message = format!("lexer error: {}", err.value);
             dcx.emit_error(message, Some(err.span));
-            if mode == SyntaxMode::Recover {
-                return Ok(empty_file(file));
-            }
             Err(ReportedError)
         }
     }
@@ -248,14 +252,37 @@ impl Lexer {
 }
 
 impl Lexer {
-    pub fn tokenize(mut self) -> Result<File, Spanned<LexerError>> {
+    pub fn tokenize(self) -> Result<File, Spanned<LexerError>> {
+        let (file, mut errors) = self.lex(false);
+        if errors.is_empty() {
+            Ok(file)
+        } else {
+            Err(errors.swap_remove(0))
+        }
+    }
+
+    /// Tokenize past errors for editor analysis, so one unterminated literal
+    /// does not erase every declaration in the file. A broken literal becomes
+    /// an empty string and lexing resumes on the next line.
+    pub fn tokenize_recovering(self) -> (File, Vec<Spanned<LexerError>>) {
+        self.lex(true)
+    }
+
+    fn lex(mut self, recover: bool) -> (File, Vec<Spanned<LexerError>>) {
+        let mut errors = Vec::new();
         while self.has_next() {
             self.anchor = self.position();
+            let start = (self.anchor, self.cursor, self.tokens.len());
             let case = match self.next_token() {
                 Ok(case) => case,
                 Err(e) => {
                     let span = self.span_from_anchor();
-                    return Err(Spanned::new(e, span));
+                    let resume = self.recover_from(&e, start);
+                    errors.push(Spanned::new(e, span));
+                    if recover && resume {
+                        continue;
+                    }
+                    break;
                 }
             };
 
@@ -280,10 +307,65 @@ impl Lexer {
         // ASI
         self.tokens = automatic_semicolon_insertion(self.tokens);
 
-        Ok(File {
+        let file = File {
             id: self.file,
             tokens: self.tokens,
-        })
+        };
+        (file, errors)
+    }
+
+    /// Replace the token that failed with a stand-in and position the cursor
+    /// after it. Returns false when the rest of the file cannot be lexed.
+    fn recover_from(&mut self, error: &LexerError, start: (Position, usize, usize)) -> bool {
+        let (anchor, cursor, tokens) = start;
+        match error {
+            LexerError::UnterminatedMultilineComment => false,
+            // The offending character or number is already consumed.
+            LexerError::InvalidCharacter(_)
+            | LexerError::InvalidIntegerLiteral
+            | LexerError::InvalidFloatLiteral => {
+                self.tokens.truncate(tokens);
+                true
+            }
+            _ => {
+                // Literals and escaped identifiers may have pushed pieces or
+                // run past their line. Resume after the literal's closing
+                // delimiter on its own line, or else at the end of the line.
+                self.tokens.truncate(tokens);
+                self.cursor = cursor;
+                self.line = anchor.line;
+                self.offset = anchor.offset;
+                self.anchor = anchor;
+                let delimiter = match error {
+                    LexerError::UnterminatedRuneLiteral => '\'',
+                    LexerError::UnterminatedEscapedIdentifier
+                    | LexerError::EscapeIdentifierMustBeSingleLine => '`',
+                    _ => '"',
+                };
+                let mut opened = false;
+                while let Some(ch) = self.first() {
+                    if ch == '\n' {
+                        break;
+                    }
+                    self.next_char();
+                    if ch == '\\' && opened {
+                        if self.first() != Some('\n') {
+                            self.next_char();
+                        }
+                    } else if ch == delimiter {
+                        if opened {
+                            break;
+                        }
+                        opened = true;
+                    }
+                }
+                let token = Token::String {
+                    value: String::new(),
+                };
+                self.push_token_with_span(token, anchor, self.position());
+                true
+            }
+        }
     }
 }
 
