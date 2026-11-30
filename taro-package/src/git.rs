@@ -200,7 +200,8 @@ pub fn fetch(
     fetch_limited(store, url, refspec, shallow, None)
 }
 
-/// [`fetch`], aborting once more than `max_bytes` have been received.
+/// [`fetch`], aborting once more than `max_bytes` have been received. An
+/// abort is reported as an error with [`git2::ErrorCode::User`].
 pub fn fetch_limited(
     store: &Repository,
     url: &str,
@@ -208,18 +209,41 @@ pub fn fetch_limited(
     shallow: bool,
     max_bytes: Option<usize>,
 ) -> Result<(), git2::Error> {
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    };
+    let exceeded = Arc::new(AtomicBool::new(false));
     let mut remote = store.remote_anonymous(url)?;
     let mut options = git2::FetchOptions::new();
     let mut callbacks = remote_callbacks();
     if let Some(max_bytes) = max_bytes {
-        callbacks.transfer_progress(move |progress| progress.received_bytes() <= max_bytes);
+        let exceeded = exceeded.clone();
+        callbacks.transfer_progress(move |progress| {
+            let within = progress.received_bytes() <= max_bytes;
+            if !within {
+                exceeded.store(true, Ordering::Relaxed);
+            }
+            within
+        });
     }
     options.remote_callbacks(callbacks);
     options.download_tags(git2::AutotagOption::None);
     if shallow && !is_local(url) {
         options.depth(1);
     }
-    remote.fetch(&[refspec], Some(&mut options), None)?;
+    // libgit2 reports an abort from the callback as a generic callback
+    // error, so the flag tells it apart from a network failure.
+    if let Err(e) = remote.fetch(&[refspec], Some(&mut options), None) {
+        if exceeded.load(Ordering::Relaxed) {
+            return Err(git2::Error::new(
+                git2::ErrorCode::User,
+                git2::ErrorClass::Callback,
+                format!("the download exceeded {} bytes", max_bytes.unwrap_or_default()),
+            ));
+        }
+        return Err(e);
+    }
     remote.disconnect()
 }
 

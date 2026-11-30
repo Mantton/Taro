@@ -23,6 +23,38 @@ use std::{collections::BTreeMap, path::PathBuf};
 /// store, and installs of package sources.
 const CACHE_LOCK_FILE: &str = "package-cache.lock";
 
+/// Takes the package cache lock, waiting for other taro processes, and holds
+/// it until the returned file is dropped. Refreshing the index or writing the
+/// package store needs it.
+pub fn lock_package_cache() -> Result<std::fs::File, String> {
+    let home = cache_home()?;
+    std::fs::create_dir_all(&home)
+        .map_err(|e| format!("failed to create package cache '{}': {}", home.display(), e))?;
+    let path = home.join(CACHE_LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("failed to open package cache lock '{}': {}", path.display(), e))?;
+    match file.try_lock() {
+        Ok(()) => {}
+        Err(std::fs::TryLockError::WouldBlock) => {
+            eprintln!("Waiting for the package cache lock at '{}'", path.display());
+            file.lock()
+                .map_err(|e| format!("failed to lock package cache '{}': {}", path.display(), e))?;
+        }
+        Err(std::fs::TryLockError::Error(e)) => {
+            return Err(format!(
+                "failed to lock package cache '{}': {}",
+                path.display(),
+                e
+            ));
+        }
+    }
+    Ok(file)
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SyncOptions {
     pub locked: bool,
@@ -804,36 +836,9 @@ impl<'a> Actor<'a> {
     /// Takes the cache-wide lock before the first read or write of the shared
     /// package store and installed sources; it is released when sync ends.
     fn lock_cache(&mut self) -> Result<(), String> {
-        if self.cache_lock.is_some() {
-            return Ok(());
+        if self.cache_lock.is_none() {
+            self.cache_lock = Some(lock_package_cache()?);
         }
-        let home = cache_home()?;
-        std::fs::create_dir_all(&home)
-            .map_err(|e| format!("failed to create package cache '{}': {}", home.display(), e))?;
-        let path = home.join(CACHE_LOCK_FILE);
-        let file = std::fs::OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .map_err(|e| format!("failed to open package cache lock '{}': {}", path.display(), e))?;
-        match file.try_lock() {
-            Ok(()) => {}
-            Err(std::fs::TryLockError::WouldBlock) => {
-                eprintln!("Waiting for the package cache lock at '{}'", path.display());
-                file.lock().map_err(|e| {
-                    format!("failed to lock package cache '{}': {}", path.display(), e)
-                })?;
-            }
-            Err(std::fs::TryLockError::Error(e)) => {
-                return Err(format!(
-                    "failed to lock package cache '{}': {}",
-                    path.display(),
-                    e
-                ));
-            }
-        }
-        self.cache_lock = Some(file);
         Ok(())
     }
 

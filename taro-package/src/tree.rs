@@ -38,12 +38,38 @@ pub struct Entry {
 /// rules: no submodules, no symlinks, no unsafe paths, and no two paths that
 /// name the same file on a case- or normalization-insensitive filesystem.
 pub fn entries(repo: &Repository, commit: Oid) -> Result<Vec<Entry>, String> {
+    entries_within(repo, commit, Budget::default())
+}
+
+/// How much of a tree [`entries_within`] reads before refusing it. Git trees
+/// share subtrees, so a small download can name far more paths than it
+/// stores; the budget is spent while reading, never after.
+#[derive(Debug, Clone, Copy)]
+pub struct Budget {
+    /// Files and directories.
+    pub entries: usize,
+    /// Bytes of all their paths.
+    pub path_bytes: usize,
+}
+
+impl Default for Budget {
+    fn default() -> Budget {
+        Budget {
+            entries: 1_000_000,
+            path_bytes: 256 << 20,
+        }
+    }
+}
+
+/// [`entries`], refusing a tree larger than `budget`.
+pub fn entries_within(repo: &Repository, commit: Oid, budget: Budget) -> Result<Vec<Entry>, String> {
     let tree = repo
         .find_commit(commit)
         .and_then(|commit| commit.tree())
         .map_err(|e| format!("cannot read the tree of commit {commit}: {e}"))?;
     let mut entries = Vec::new();
-    collect(repo, &tree, "", &mut entries)?;
+    let mut left = budget;
+    collect(repo, &tree, "", &mut entries, &mut left)?;
     let paths: Vec<&str> = entries.iter().map(|entry| entry.path.as_str()).collect();
     check_collisions(&paths)?;
     entries.sort_by(|a, b| a.path.as_bytes().cmp(b.path.as_bytes()));
@@ -55,11 +81,18 @@ fn collect(
     tree: &git2::Tree<'_>,
     prefix: &str,
     out: &mut Vec<Entry>,
+    left: &mut Budget,
 ) -> Result<(), String> {
     for item in tree.iter() {
         let name = item
             .name()
             .map_err(|_| format!("a path in '{prefix}' is not valid UTF-8"))?;
+        let path_len = prefix.len() + 1 + name.len();
+        if left.entries == 0 || left.path_bytes < path_len {
+            return Err("it has too many files and directories to read".to_string());
+        }
+        left.entries -= 1;
+        left.path_bytes -= path_len;
         let path = if prefix.is_empty() {
             name.to_string()
         } else {
@@ -76,7 +109,7 @@ fn collect(
                 let subtree = repo
                     .find_tree(item.id())
                     .map_err(|e| format!("cannot read directory '{path}': {e}"))?;
-                collect(repo, &subtree, &path, out)?;
+                collect(repo, &subtree, &path, out, left)?;
             }
             0o100644 | 0o100664 => out.push(Entry {
                 path,
@@ -416,6 +449,29 @@ mod tests {
             let error = hash_commit(&repo, revision).unwrap_err();
             assert!(error.contains("not a safe package path"), "{name}: {error}");
         }
+    }
+
+    #[test]
+    fn shared_subtrees_cannot_expand_past_the_budget() {
+        // Twenty levels of a directory holding its child twice name a million
+        // paths with twenty-one objects.
+        let (_dir, repo) = repo();
+        let blob = repo.blob(b"a").unwrap();
+        let mut tree = raw_tree(&repo, &[("100644", "leaf", blob)]);
+        for _ in 0..20 {
+            tree = raw_tree(&repo, &[("40000", "a", tree), ("40000", "b", tree)]);
+        }
+        let signature = git2::Signature::now("Taro Test", "taro@example.com").unwrap();
+        let tree = repo.find_tree(tree).unwrap();
+        let revision = repo
+            .commit(None, &signature, &signature, "wide", &tree, &[])
+            .unwrap();
+        let budget = Budget {
+            entries: 10_000,
+            ..Budget::default()
+        };
+        let error = entries_within(&repo, revision, budget).unwrap_err();
+        assert!(error.contains("too many files"), "{error}");
     }
 
     #[test]

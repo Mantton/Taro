@@ -31,6 +31,9 @@ pub struct Limits {
     /// Uncompressed bytes of one release's files, all of which are read to
     /// hash it.
     pub file_bytes: u64,
+    /// Time after which a sync examines no more tags and writes what it has,
+    /// well inside the drain's per-package timeout.
+    pub time: std::time::Duration,
 }
 
 impl Default for Limits {
@@ -41,6 +44,7 @@ impl Default for Limits {
             fetch_bytes: 64 << 20,
             files: 20_000,
             file_bytes: 256 << 20,
+            time: std::time::Duration::from_secs(240),
         }
     }
 }
@@ -181,77 +185,66 @@ pub fn sync_package(
     url: &str,
     limits: Limits,
 ) -> Result<Report, Transient> {
+    let started = std::time::Instant::now();
     let owner_repo = match check_name(package) {
         Ok(owner_repo) => owner_repo,
         Err(e) => return Ok(Report::rejected(e)),
     };
+    let mut loaded = match load(index_dir, package) {
+        Ok(loaded) => loaded,
+        Err(report) => return Ok(report),
+    };
+    let blocked = match read_blocked(index_dir) {
+        Ok(blocked) => blocked,
+        Err(e) => {
+            return Ok(Report::rejected(format!(
+                "{e}; a maintainer must repair {BLOCKED_FILE}"
+            )));
+        }
+    };
+    let mut messages = Vec::new();
+    // Maintainer blocks need nothing from the repository, so they apply even
+    // when the sync stops below.
+    let mut flipped = apply_blocks(&mut loaded.listing, &blocked, package, &mut messages);
+
     if !repo.full_name.eq_ignore_ascii_case(owner_repo) {
-        return Ok(Report::rejected(format!(
+        return stop(&loaded, &flipped, messages, format!(
             "this repository is now github.com/{}, so '{package}' is frozen: no versions are added, yanked or unyanked. Publish it under its new name; a maintainer can repair the old one",
             repo.full_name
-        )));
+        ));
     }
-
-    let relative = index_path(package);
-    let file = index_dir.join(&relative);
-    let existing_text = match read_package_file(index_dir, &relative) {
-        Ok(text) => text,
-        Err(e) => return Ok(Report::rejected(format!("{e}; a maintainer must repair the index"))),
-    };
-    let mut listing = match &existing_text {
-        Some(text) => match index::parse_listing(&relative, text) {
-            Ok(listing) => listing,
-            Err(e) => {
-                return Ok(Report::rejected(format!(
-                    "{e}; a maintainer must repair the index file"
-                )));
-            }
-        },
-        None => index::Listing {
-            entries: Vec::new(),
-            lines: Vec::new(),
-            newer_schema: 0,
-        },
-    };
-    if listing.newer_schema > 0 {
-        return Ok(Report::rejected(format!(
-            "{relative} has lines in a newer schema than this bot writes; the sync bot needs updating"
-        )));
-    }
-    if let Some(entry) = listing
+    if let Some(entry) = loaded
+        .listing
         .entries
         .iter()
         .find(|entry| entry.repo_id != Some(repo.id))
     {
-        return Ok(Report::rejected(format!(
+        let reason = format!(
             "'{package}' was published from repository {}, but github.com/{} is now repository {}; it is frozen until a maintainer repairs it",
             entry.repo_id.unwrap_or_default(),
             repo.full_name,
             repo.id
-        )));
+        );
+        return stop(&loaded, &flipped, messages, reason);
     }
-
-    let blocked = read_blocked(index_dir).map_err(Transient)?;
     if blocked.packages.iter().any(|name| name == package) {
-        return Ok(Report::rejected(format!(
+        return stop(&loaded, &flipped, messages, format!(
             "'{package}' is blocked by the index maintainers ({BLOCKED_FILE}); nothing is added, yanked or unyanked"
-        )));
+        ));
     }
-    let blocked_versions: Vec<&semver::Version> = blocked
-        .versions
-        .iter()
-        .filter(|(name, _)| name == package)
-        .map(|(_, version)| version)
-        .collect();
-    let is_blocked = |version: &semver::Version| {
-        blocked_versions
-            .iter()
-            .any(|blocked| release_key(blocked) == release_key(version))
-    };
+    let is_blocked = |version: &semver::Version| blocked.blocks(package, version);
+    let relative = loaded.relative.clone();
 
     let scratch = Scratch::new()?;
-    let refs = git::list_remote(&scratch.repo, url).map_err(Transient)?;
-    let mut messages = Vec::new();
+    let refs = match git::list_remote(&scratch.repo, url) {
+        Ok(refs) => refs,
+        Err(e) if flipped.is_empty() => return Err(Transient(e)),
+        Err(e) => {
+            return stop(&loaded, &flipped, messages, format!(
+                "the repository's tags could not be listed ({e}); request another sync for its releases"
+            ));
+        }
+    };
 
     // Release tags by version, and yank tags.
     let mut by_version: BTreeMap<semver::Version, Vec<(String, Oid)>> = BTreeMap::new();
@@ -300,13 +293,14 @@ pub fn sync_package(
     }
 
     // Indexed versions never change, even if their tag moved.
-    let indexed: Vec<semver::Version> = listing
+    let indexed: Vec<semver::Version> = loaded
+        .listing
         .entries
         .iter()
         .map(|entry| entry.version().map(|v| release_key(&v)))
         .collect::<Result<_, _>>()
         .map_err(|e| Transient(format!("{relative}: {e}")))?;
-    for (entry, version) in listing.entries.iter().zip(&indexed) {
+    for (entry, version) in loaded.listing.entries.iter().zip(&indexed) {
         if let Some(release) = releases
             .iter()
             .find(|r| release_key(&r.version) == *version)
@@ -338,17 +332,28 @@ pub fn sync_package(
     let mut appended = Vec::new();
     let mut refused = 0;
     for (examined, release) in new.iter().enumerate() {
-        if appended.len() == limits.added || examined == limits.examined {
-            let rest: Vec<String> = new[examined..]
-                .iter()
-                .take(8)
-                .map(|release| format!("`{}`", release.tag))
-                .collect();
+        let left = new.len() - examined;
+        let listed: Vec<String> = new[examined..]
+            .iter()
+            .take(8)
+            .map(|release| format!("`{}`", release.tag))
+            .collect();
+        let listed = format!(
+            "{}{}",
+            listed.join(", "),
+            if left > listed.len() { ", ..." } else { "" }
+        );
+        if appended.len() == limits.added {
             messages.push(format!(
-                "{} older tags were not examined ({}{}); request another sync for them",
-                new.len() - examined,
-                rest.join(", "),
-                if new.len() - examined > rest.len() { ", ..." } else { "" }
+                "{left} older tags are left for the next sync ({listed}); request another sync for them"
+            ));
+            break;
+        }
+        if examined == limits.examined || started.elapsed() > limits.time {
+            messages.push(format!(
+                "{left} older tags were not examined ({listed}). Each sync examines new tags newest first and stops after {} tags or {} seconds, so request another sync; if these stay unexamined, delete newer tags that will never be releases",
+                limits.examined,
+                limits.time.as_secs()
             ));
             break;
         }
@@ -365,9 +370,8 @@ pub fn sync_package(
     }
 
     // Yanks follow the complete tag listing above.
-    let mut flipped = Vec::new();
     for (i, version) in indexed.iter().enumerate() {
-        let entry = &mut listing.entries[i];
+        let entry = &mut loaded.listing.entries[i];
         // Blocked versions stay yanked whatever the tags say.
         let yanked = yanks.contains(&entry.tag.as_str()) || is_blocked(version);
         if entry.yanked != yanked {
@@ -386,7 +390,8 @@ pub fn sync_package(
             messages.push(format!("yanked {}", entry.version));
         }
     }
-    let tags: Vec<&str> = listing
+    let tags: Vec<&str> = loaded
+        .listing
         .entries
         .iter()
         .chain(&appended)
@@ -403,7 +408,7 @@ pub fn sync_package(
     if appended.is_empty() && flipped.is_empty() {
         let outcome = if refused > 0 {
             Outcome::Rejected
-        } else if existing_text.is_none() {
+        } else if loaded.existing_text.is_none() {
             messages.push("no release tags such as `v1.0.0` were found".to_string());
             Outcome::Rejected
         } else {
@@ -413,45 +418,7 @@ pub fn sync_package(
         return Ok(Report { outcome, messages });
     }
 
-    let mut lines: Vec<String> = existing_text
-        .as_deref()
-        .unwrap_or("")
-        .lines()
-        .map(str::to_string)
-        .collect();
-    let encode = |entry: &index::Entry| {
-        serde_json::to_string(entry).map_err(|e| Transient(format!("cannot encode a line: {e}")))
-    };
-    for i in flipped {
-        let number = listing.lines[i];
-        let Some(line) = flip_yanked(&lines[number], listing.entries[i].yanked) else {
-            return Ok(Report::rejected(format!(
-                "line {} of {relative} cannot change `yanked` without rewriting it; a maintainer must repair the file",
-                number + 1
-            )));
-        };
-        lines[number] = line;
-    }
-    for entry in &appended {
-        lines.push(encode(entry)?);
-    }
-    let mut text = lines.join("\n");
-    text.push('\n');
-    // The result must read back under the client's rules.
-    if let Err(e) = index::parse_listing(&relative, &text) {
-        return Ok(Report::rejected(format!(
-            "the updated index file would be invalid ({e}); nothing was written"
-        )));
-    }
-    if let Some(parent) = file.parent() {
-        std::fs::create_dir_all(parent)
-            .map_err(|e| Transient(format!("cannot create {}: {e}", parent.display())))?;
-    }
-    std::fs::write(&file, text).map_err(|e| Transient(format!("cannot write {relative}: {e}")))?;
-    Ok(Report {
-        outcome: Outcome::Changed,
-        messages,
-    })
+    write_listing(&loaded, &flipped, &appended, messages)
 }
 
 /// Fetches and validates one release. The outer error is transient; the
@@ -521,6 +488,15 @@ pub struct Blocked {
     pub versions: Vec<(String, semver::Version)>,
 }
 
+impl Blocked {
+    /// Whether the maintainers blocked `version` of `package`.
+    pub fn blocks(&self, package: &str, version: &semver::Version) -> bool {
+        self.versions
+            .iter()
+            .any(|(name, blocked)| name == package && release_key(blocked) == release_key(version))
+    }
+}
+
 pub fn parse_blocked(text: &str) -> Result<Blocked, String> {
     let mut blocked = Blocked::default();
     for (number, line) in text.lines().enumerate() {
@@ -556,27 +532,177 @@ fn read_blocked(index_dir: &Path) -> Result<Blocked, String> {
     }
 }
 
-/// `line` with only its `yanked` value changed to `yanked`, or `None` if
-/// that cannot be done without rewriting other text.
-fn flip_yanked(line: &str, yanked: bool) -> Option<String> {
-    let old = format!("\"yanked\":{}", !yanked);
-    if line.matches(&old).count() != 1 {
-        return None;
-    }
-    let flipped = line.replacen(&old, &format!("\"yanked\":{yanked}"), 1);
-    let parse = |text: &str| {
-        let mut value: serde_json::Value = serde_json::from_str(text).ok()?;
-        let was = value.as_object_mut()?.remove("yanked")?.as_bool()?;
-        Some((value, was))
+/// A package's index file as read for a sync.
+struct Loaded {
+    relative: String,
+    file: PathBuf,
+    existing_text: Option<String>,
+    listing: index::Listing,
+}
+
+/// Reads `package`'s index file. Faults only a maintainer can repair are
+/// returned as rejections.
+fn load(index_dir: &Path, package: &str) -> Result<Loaded, Report> {
+    let relative = index_path(package);
+    let file = index_dir.join(&relative);
+    let existing_text = read_package_file(index_dir, &relative)
+        .map_err(|e| Report::rejected(format!("{e}; a maintainer must repair the index")))?;
+    let listing = match &existing_text {
+        Some(text) => index::parse_listing(&relative, text).map_err(|e| {
+            Report::rejected(format!("{e}; a maintainer must repair the index file"))
+        })?,
+        None => index::Listing {
+            entries: Vec::new(),
+            lines: Vec::new(),
+            newer_schema: 0,
+        },
     };
-    match (parse(line), parse(&flipped)) {
-        (Some((before, was)), Some((after, now)))
-            if before == after && was == !yanked && now == yanked =>
-        {
-            Some(flipped)
-        }
-        _ => None,
+    if listing.newer_schema > 0 {
+        return Err(Report::rejected(format!(
+            "{relative} has lines in a newer schema than this bot writes; the sync bot needs updating"
+        )));
     }
+    if let Some(text) = &existing_text
+        && let Some(number) = non_canonical_line(text, &listing)
+    {
+        return Err(Report::rejected(format!(
+            "line {} of {relative} is not written the way the sync bot writes lines; a maintainer must repair the file",
+            number + 1
+        )));
+    }
+    Ok(Loaded {
+        relative,
+        file,
+        existing_text,
+        listing,
+    })
+}
+
+/// The first line of `text` that is not exactly the bot's encoding of its
+/// entry. Every line is canonical, so changing `yanked` by re-encoding an
+/// entry changes nothing else.
+fn non_canonical_line(text: &str, listing: &index::Listing) -> Option<usize> {
+    let lines: Vec<&str> = text.lines().collect();
+    listing
+        .entries
+        .iter()
+        .zip(&listing.lines)
+        .find(|(entry, number)| {
+            serde_json::to_string(entry).ok().as_deref() != lines.get(**number).copied()
+        })
+        .map(|(_, number)| *number)
+}
+
+/// Yanks every version of `package` that `blocked` lists.
+fn apply_blocks(
+    listing: &mut index::Listing,
+    blocked: &Blocked,
+    package: &str,
+    messages: &mut Vec<String>,
+) -> Vec<usize> {
+    let mut flipped = Vec::new();
+    for (i, entry) in listing.entries.iter_mut().enumerate() {
+        if !entry.yanked
+            && entry
+                .version()
+                .is_ok_and(|version| blocked.blocks(package, &version))
+        {
+            entry.yanked = true;
+            flipped.push(i);
+            messages.push(format!(
+                "yanked {}: the index maintainers blocked it",
+                entry.version
+            ));
+        }
+    }
+    flipped
+}
+
+/// Ends a sync for `reason`, still writing any maintainer yanks.
+fn stop(
+    loaded: &Loaded,
+    flipped: &[usize],
+    mut messages: Vec<String>,
+    reason: String,
+) -> Result<Report, Transient> {
+    if flipped.is_empty() {
+        return Ok(Report::rejected(reason));
+    }
+    messages.push(reason);
+    write_listing(loaded, flipped, &[], messages)
+}
+
+/// Writes `loaded` with the `flipped` entries re-encoded and `appended`
+/// added, if the result reads back under the client's rules.
+fn write_listing(
+    loaded: &Loaded,
+    flipped: &[usize],
+    appended: &[index::Entry],
+    messages: Vec<String>,
+) -> Result<Report, Transient> {
+    let relative = &loaded.relative;
+    let mut lines: Vec<String> = loaded
+        .existing_text
+        .as_deref()
+        .unwrap_or("")
+        .lines()
+        .map(str::to_string)
+        .collect();
+    let encode = |entry: &index::Entry| {
+        serde_json::to_string(entry).map_err(|e| Transient(format!("cannot encode a line: {e}")))
+    };
+    for &i in flipped {
+        lines[loaded.listing.lines[i]] = encode(&loaded.listing.entries[i])?;
+    }
+    for entry in appended {
+        lines.push(encode(entry)?);
+    }
+    let mut text = lines.join("\n");
+    text.push('\n');
+    if let Err(e) = index::parse_listing(relative, &text) {
+        return Ok(Report::rejected(format!(
+            "the updated index file would be invalid ({e}); nothing was written"
+        )));
+    }
+    if let Some(parent) = loaded.file.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| Transient(format!("cannot create {}: {e}", parent.display())))?;
+    }
+    std::fs::write(&loaded.file, text)
+        .map_err(|e| Transient(format!("cannot write {relative}: {e}")))?;
+    Ok(Report {
+        outcome: Outcome::Changed,
+        messages,
+    })
+}
+
+/// Applies only the maintainers' blocks to `package`, for when its
+/// repository is gone or private and cannot be synced.
+pub fn block_package(index_dir: &Path, package: &str) -> Result<Report, Transient> {
+    if let Err(e) = check_name(package) {
+        return Ok(Report::rejected(e));
+    }
+    let mut loaded = match load(index_dir, package) {
+        Ok(loaded) => loaded,
+        Err(report) => return Ok(report),
+    };
+    let blocked = match read_blocked(index_dir) {
+        Ok(blocked) => blocked,
+        Err(e) => {
+            return Ok(Report::rejected(format!(
+                "{e}; a maintainer must repair {BLOCKED_FILE}"
+            )));
+        }
+    };
+    let mut messages = Vec::new();
+    let flipped = apply_blocks(&mut loaded.listing, &blocked, package, &mut messages);
+    if flipped.is_empty() {
+        return Ok(Report {
+            outcome: Outcome::NoOp,
+            messages: vec!["no maintainer blocks to apply".to_string()],
+        });
+    }
+    write_listing(&loaded, &flipped, &[], messages)
 }
 
 /// Reads the package file at `relative` (a checked package name plus
@@ -605,14 +731,17 @@ fn read_package_file(index_dir: &Path, relative: &str) -> Result<Option<String>,
 /// Checks a release's file count and size from object headers, before
 /// hashing reads every file.
 fn check_size(store: &Repository, commit: Oid, limits: Limits) -> Result<(), String> {
-    let entries = tree::entries(store, commit)?;
-    if entries.len() > limits.files {
-        return Err(format!(
-            "it has {} files; a release can have at most {}",
-            entries.len(),
-            limits.files
-        ));
-    }
+    let budget = tree::Budget {
+        entries: limits.files,
+        path_bytes: limits.files.saturating_mul(256),
+    };
+    let entries = tree::entries_within(store, commit, budget).map_err(|e| {
+        if e.contains("too many files") {
+            format!("it has more than {} files and directories", limits.files)
+        } else {
+            e
+        }
+    })?;
     let odb = store
         .odb()
         .map_err(|e| format!("cannot read its objects: {e}"))?;
@@ -706,7 +835,6 @@ pub fn check_index_at(
         .revparse_single(head)
         .and_then(|object| object.peel_to_tree())
         .map_err(|e| format!("cannot read {head}: {e}"))?;
-    let files = package_files(&repo, &head)?;
     let mut problems = Vec::new();
     if let Some(entry) = head.get_name(BLOCKED_FILE) {
         let text = repo
@@ -723,6 +851,24 @@ pub fn check_index_at(
             None => problems.push(format!("{BLOCKED_FILE} must be a UTF-8 file with mode 100644")),
         }
     }
+    if policy == Policy::Unchanged {
+        // Compared by tree ID, so a pull request's package data is never
+        // expanded or read.
+        let base = base
+            .ok_or_else(|| "checking that package files are unchanged needs a base".to_string())?;
+        let base_tree = repo
+            .revparse_single(base)
+            .and_then(|object| object.peel_to_tree())
+            .map_err(|e| format!("cannot read the base {base}: {e}"))?;
+        let id = |tree: &git2::Tree| tree.get_name("github.com").map(|e| (e.id(), e.filemode()));
+        if id(&head) != id(&base_tree) {
+            problems.push(
+                "package files under github.com/ changed; they are written by the sync bot, and a maintainer repair must be merged deliberately".to_string(),
+            );
+        }
+        return Ok(problems);
+    }
+    let files = package_files(&repo, &head)?;
     for (path, file) in &files {
         let name = path.strip_suffix(".json").unwrap_or(path);
         if !path.ends_with(".json") || check_name(name).is_err() {
@@ -750,6 +896,12 @@ pub fn check_index_at(
                 {
                     problems.push(format!("{path} lists more than one repo_id"));
                 }
+                if let Some(number) = non_canonical_line(text, &listing) {
+                    problems.push(format!(
+                        "{path}: line {} is not written the way the sync bot writes lines (compact JSON, fields in order)",
+                        number + 1
+                    ));
+                }
                 for entry in &listing.entries {
                     for dep in &entry.deps {
                         if let Err(e) = check_name(&dep.name) {
@@ -764,27 +916,12 @@ pub fn check_index_at(
             Err(e) => problems.push(e),
         }
     }
-    if policy == Policy::Unchanged && base.is_none() {
-        return Err("checking that package files are unchanged needs a base".to_string());
-    }
     if let Some(base) = base {
         let base_tree = repo
             .revparse_single(base)
             .and_then(|object| object.peel_to_tree())
             .map_err(|e| format!("cannot read the base {base}: {e}"))?;
         let base_files = package_files(&repo, &base_tree)?;
-        if policy == Policy::Unchanged {
-            for (path, new) in &files {
-                let same = base_files
-                    .get(path)
-                    .is_some_and(|old| old.mode == new.mode && old.text == new.text);
-                if !same {
-                    problems.push(format!(
-                        "{path} changed; package files are written by the sync bot, and a maintainer repair must be merged deliberately"
-                    ));
-                }
-            }
-        }
         for (path, old) in base_files {
             let Some(new) = files.get(&path) else {
                 problems.push(format!(
@@ -898,7 +1035,7 @@ fn appended_only(old: &str, new: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::{
-        GitHubRepo, Limits, Outcome, Policy, Report, check_index, check_name, flip_yanked,
+        GitHubRepo, Limits, Outcome, Policy, Report, block_package, check_index, check_name,
         sync_package,
     };
     use crate::{index, test_support::TempDir};
@@ -1361,7 +1498,7 @@ mod tests {
             files: 1,
             ..Limits::default()
         });
-        assert!(mentions(&files, "it has 2 files"), "{files:?}");
+        assert!(mentions(&files, "more than 1 files"), "{files:?}");
     }
 
     #[test]
@@ -1441,8 +1578,7 @@ mod tests {
         let problems = check_index(&dir, Some(&base), Policy::Unchanged)
             .unwrap()
             .join("\n");
-        assert!(problems.contains("io.json changed"), "{problems}");
-        assert!(problems.contains("fs.json changed"), "{problems}");
+        assert!(problems.contains("package files under github.com/ changed"), "{problems}");
         assert!(check_index(&dir, None, Policy::Unchanged).is_err());
     }
 
@@ -1488,16 +1624,26 @@ mod tests {
     }
 
     #[test]
-    fn yank_flips_change_only_the_flag() {
-        let line = r#"{"schema":1,"later":{"yanked":false},"yanked":false}"#;
-        // Two occurrences: the flip cannot tell which is the flag.
-        assert_eq!(flip_yanked(line, true), None);
-        let line = r#"{"schema":1,"note":"x",  "yanked":false}"#;
-        assert_eq!(
-            flip_yanked(line, true).unwrap(),
-            r#"{"schema":1,"note":"x",  "yanked":true}"#
-        );
-        assert_eq!(flip_yanked(line, false), None, "already unyanked");
+    fn lines_must_be_canonical_so_yanks_change_only_the_flag() {
+        let fixture = fixture("bot-canonical");
+        let commit = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+        let text = std::fs::read_to_string(fixture.file()).unwrap();
+        // Valid JSON, but not the bot's encoding: a yank would rewrite more
+        // than the flag, so the bot refuses until a maintainer repairs it.
+        let spaced = text.replace("\"yanked\":false", "\"yanked\": false");
+        std::fs::write(fixture.file(), &spaced).unwrap();
+        fixture.tag("yank/v1.0.0", commit);
+        let report = fixture.sync();
+        assert_eq!(report.outcome, Outcome::Rejected, "{report:?}");
+        assert!(mentions(&report, "not written the way the sync bot writes"), "{report:?}");
+
+        let dir = TempDir::new("check-canonical");
+        index_repo(&dir, &[("github.com/example/dep.json", spaced)]);
+        let problems = check_index(&dir, None, Policy::AppendOnly)
+            .unwrap()
+            .join("\n");
+        assert!(problems.contains("line 1 is not written the way"), "{problems}");
     }
 
     #[test]
@@ -1509,5 +1655,171 @@ mod tests {
             .join("\n");
         assert!(problems.contains("blocked.txt:2"), "{problems}");
         assert!(!problems.contains("blocked.txt:1"), "{problems}");
+    }
+
+    #[test]
+    fn maintainer_blocks_apply_without_the_repository() {
+        let fixture = fixture("bot-block-offline");
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+        std::fs::write(fixture.index.join("blocked.txt"), format!("{PACKAGE} 1.0.0\n")).unwrap();
+
+        // The repository is gone: tag listing fails, but the block applies.
+        std::fs::remove_dir_all(&fixture.upstream).unwrap();
+        let report = fixture.sync();
+        assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
+        assert!(mentions(&report, "could not be listed"), "{report:?}");
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
+
+        // Without a block, the same failure is transient: no author change
+        // (such as an unyank) happens without a complete tag listing.
+        std::fs::write(fixture.index.join("blocked.txt"), "").unwrap();
+        let unreachable = sync_package(
+            &fixture.index,
+            PACKAGE,
+            &fixture.repo,
+            fixture.upstream.to_str().unwrap(),
+            Limits::default(),
+        );
+        assert!(unreachable.is_err());
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
+    }
+
+    #[test]
+    fn blocks_alone_apply_to_private_or_deleted_repositories() {
+        let fixture = fixture("bot-block-only");
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+        assert_eq!(block_package(&fixture.index, PACKAGE).unwrap().outcome, Outcome::NoOp);
+        std::fs::write(fixture.index.join("blocked.txt"), format!("{PACKAGE} 1.0.0\n")).unwrap();
+        let report = block_package(&fixture.index, PACKAGE).unwrap();
+        assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), true)]);
+    }
+
+    #[test]
+    fn a_malformed_block_list_is_a_maintainer_fault() {
+        let fixture = fixture("bot-block-bad");
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        std::fs::write(fixture.index.join("blocked.txt"), "Not A Name\n").unwrap();
+        let report = fixture.sync();
+        assert_eq!(report.outcome, Outcome::Rejected, "{report:?}");
+        assert!(mentions(&report, "a maintainer must repair blocked.txt"), "{report:?}");
+    }
+
+    #[test]
+    fn syncs_stop_in_time_and_keep_validated_releases() {
+        let fixture = fixture("bot-deadline");
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        fixture.release("v2.0.0", &manifest(PACKAGE, "2.0.0", ""));
+        let none = fixture.sync_with(Limits {
+            time: std::time::Duration::ZERO,
+            ..Limits::default()
+        });
+        assert!(mentions(&none, "2 older tags were not examined"), "{none:?}");
+
+        let one = fixture.sync_with(Limits {
+            added: 1,
+            ..Limits::default()
+        });
+        assert_eq!(one.outcome, Outcome::Changed, "{one:?}");
+        assert!(mentions(&one, "1 older tags are left for the next sync"), "{one:?}");
+        assert_eq!(fixture.versions(), [("2.0.0".to_string(), false)]);
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+        assert_eq!(fixture.versions().len(), 2);
+    }
+
+    /// Serves `dir` over the smart `git://` protocol, where libgit2 counts
+    /// downloaded bytes (its local transport copies objects without a pack).
+    struct GitDaemon {
+        child: std::process::Child,
+        pid_file: PathBuf,
+        port: u16,
+    }
+
+    impl GitDaemon {
+        fn serve(dir: &Path) -> GitDaemon {
+            let port = std::net::TcpListener::bind("127.0.0.1:0")
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+            // `git` may be a shim that runs the daemon as a child, so the
+            // daemon is stopped by its pid file, and it gets no handle on
+            // the test's output to keep open.
+            let pid_file = dir.join("git-daemon.pid");
+            let child = std::process::Command::new("git")
+                .arg("daemon")
+                .arg(format!("--base-path={}", dir.display()))
+                .arg(format!("--pid-file={}", pid_file.display()))
+                .args(["--export-all", "--reuseaddr", "--listen=127.0.0.1"])
+                .arg(format!("--port={port}"))
+                .arg(dir)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("git daemon");
+            for _ in 0..100 {
+                if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
+                    return GitDaemon {
+                        child,
+                        pid_file,
+                        port,
+                    };
+                }
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            panic!("git daemon did not start");
+        }
+    }
+
+    impl Drop for GitDaemon {
+        fn drop(&mut self) {
+            if let Ok(pid) = std::fs::read_to_string(&self.pid_file) {
+                let _ = std::process::Command::new("kill")
+                    .arg(pid.trim())
+                    .status();
+            }
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    #[test]
+    fn downloads_are_capped() {
+        let fixture = fixture("bot-fetch-cap");
+        // Incompressible content, so the pack is at least this large.
+        let mut state = 0x2545_f491_u32;
+        let noise: Vec<u8> = (0..200_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                state as u8
+            })
+            .collect();
+        std::fs::write(fixture.upstream.join("noise.bin"), noise).unwrap();
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        let daemon = GitDaemon::serve(fixture.upstream.parent().unwrap());
+        let url = format!("git://127.0.0.1:{}/upstream", daemon.port);
+        let sync = |fetch_bytes| {
+            sync_package(
+                &fixture.index,
+                PACKAGE,
+                &fixture.repo,
+                &url,
+                Limits {
+                    fetch_bytes,
+                    ..Limits::default()
+                },
+            )
+            .unwrap()
+        };
+        let capped = sync(50_000);
+        assert_eq!(capped.outcome, Outcome::Rejected, "{capped:?}");
+        assert!(mentions(&capped, "to download"), "{capped:?}");
+        let allowed = sync(1 << 20);
+        assert_eq!(allowed.outcome, Outcome::Changed, "{allowed:?}");
     }
 }

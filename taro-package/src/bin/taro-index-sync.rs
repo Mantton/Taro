@@ -2,6 +2,7 @@
 //!
 //! ```text
 //! taro-index-sync sync --index <dir> --package <name> --repo-id <id> --repo-name <owner/repo> [--url <git url>]
+//! taro-index-sync block --index <dir> --package <name>
 //! taro-index-sync check --index <dir> [--head <commit>] [--base <commit>] [--unchanged]
 //! ```
 //!
@@ -16,6 +17,7 @@ use taro_package::sync::{self, GitHubRepo, Limits, Policy};
 
 const USAGE: &str = "usage:
   taro-index-sync sync --index <dir> --package <name> --repo-id <id> --repo-name <owner/repo> [--url <git url>]
+  taro-index-sync block --index <dir> --package <name>
   taro-index-sync check --index <dir> [--head <commit>] [--base <commit>] [--unchanged]";
 const TRANSIENT: u8 = 75;
 
@@ -62,20 +64,16 @@ fn main() -> ExitCode {
                 return usage(&format!("unknown flag --{extra}"));
             }
             let repo = GitHubRepo { id, full_name };
-            match sync::sync_package(&index, &package, &repo, &url, Limits::default()) {
-                Ok(report) => {
-                    let json = serde_json::json!({
-                        "outcome": report.outcome.as_str(),
-                        "messages": report.messages,
-                    });
-                    println!("{json}");
-                    ExitCode::SUCCESS
-                }
-                Err(sync::Transient(reason)) => {
-                    eprintln!("{reason}");
-                    ExitCode::from(TRANSIENT)
-                }
+            report(sync::sync_package(&index, &package, &repo, &url, Limits::default()))
+        }
+        "block" => {
+            let Some(package) = take(&mut flags, "package") else {
+                return usage("block needs --package");
+            };
+            if let Some(extra) = flags.keys().next() {
+                return usage(&format!("unknown flag --{extra}"));
             }
+            report(sync::block_package(&index, &package))
         }
         "check" => {
             let base = take(&mut flags, "base");
@@ -103,6 +101,24 @@ fn main() -> ExitCode {
             }
         }
         other => usage(&format!("unknown command '{other}'")),
+    }
+}
+
+/// Prints a report as JSON, or exits 75 for a transient failure.
+fn report(result: Result<sync::Report, sync::Transient>) -> ExitCode {
+    match result {
+        Ok(report) => {
+            let json = serde_json::json!({
+                "outcome": report.outcome.as_str(),
+                "messages": report.messages,
+            });
+            println!("{json}");
+            ExitCode::SUCCESS
+        }
+        Err(sync::Transient(reason)) => {
+            eprintln!("{reason}");
+            ExitCode::from(TRANSIENT)
+        }
     }
 }
 

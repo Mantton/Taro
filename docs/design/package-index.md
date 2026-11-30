@@ -65,6 +65,9 @@ Tree rules, applied to indexed and direct-Git packages alike:
 
 - Reject submodules, every symlink (mode `120000`), unsafe paths (absolute, `..`, `.git`), and paths
   that collide under case folding or Unicode normalization.
+- Reject trees nested more than 64 directories deep, or naming more than a million files and
+  directories (or 256 MiB of paths). Shared subtrees let a small download name far more paths than it
+  stores, so these limits apply while the tree is read.
 
 Installation writes each blob's raw bytes with the mode from its tree entry. No checkout filters,
 line-ending conversion or `ident` expansion apply. The installed directory therefore hashes to the
@@ -104,6 +107,18 @@ For each package it:
    - the version is not already indexed, comparing versions without build metadata;
    - `1.2.0` and `v1.2.0` do not point at different commits.
 4. Leaves an indexed version unchanged when its tag has moved, and reports that on the issue.
+
+New tags are examined newest first, so old version tags from before a repository used Taro never hold
+up new releases. One sync adds at most 32 versions and examines at most 128 tags in 240 seconds; it
+writes what it validated and the next sync continues. Each release is limited to 64 MiB downloaded,
+20,000 files and 256 MiB of file content before it is hashed.
+
+Every line the bot writes is the compact JSON encoding of its entry, fields in order, and the index
+check requires that of every line. A yank therefore changes exactly the `yanked` value.
+
+The repository's identity is checked by name and ID before the sync and by ID after it, but the tags
+themselves are read by name. A name could point elsewhere between the checks only if the original
+repository moved away and back, which only its owner can do, and its owner can already push tags.
 
 Every sync issue ends in a terminal state:
 

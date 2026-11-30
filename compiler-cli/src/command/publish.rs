@@ -98,6 +98,8 @@ fn published_in_index(deps: &[index::Dependency]) -> Result<(), String> {
     if deps.is_empty() {
         return Ok(());
     }
+    // Refreshing the shared index copy needs the cache lock, as resolution does.
+    let _lock = crate::package::sync::lock_package_cache()?;
     let index = index::Index::refresh(&index::url())?;
     for dep in deps {
         check_name(&dep.name).map_err(|e| format!("its dependency {e}"))?;
