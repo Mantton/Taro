@@ -42,13 +42,76 @@ pub fn branch_exists(repo: &git2::Repository, name: &str) -> bool {
 }
 
 /// Reference: https://github.com/rust-lang/git2-rs/blob/master/examples/fetch.rs
+/// Which credential sources one fetch has offered, so a rejected credential
+/// moves on to the next source instead of being retried forever.
+#[derive(Default)]
+struct CredentialAttempts {
+    username: bool,
+    ssh_agent: bool,
+    helper: bool,
+    default: bool,
+}
+
+/// Authenticates the way `git` does: an SSH agent for SSH remotes, the
+/// user's Git credential helpers for HTTPS, then the platform's default
+/// credentials. Each source is offered once per fetch.
+fn next_credential(
+    config: Option<&git2::Config>,
+    attempts: &mut CredentialAttempts,
+    url: &str,
+    username: Option<&str>,
+    allowed: git2::CredentialType,
+) -> Result<git2::Cred, git2::Error> {
+    use git2::CredentialType;
+    if allowed.contains(CredentialType::USERNAME) && !attempts.username {
+        attempts.username = true;
+        return git2::Cred::username(username.unwrap_or("git"));
+    }
+    if allowed.contains(CredentialType::SSH_KEY) && !attempts.ssh_agent {
+        attempts.ssh_agent = true;
+        return git2::Cred::ssh_key_from_agent(username.unwrap_or("git"));
+    }
+    if allowed.contains(CredentialType::USER_PASS_PLAINTEXT) && !attempts.helper {
+        attempts.helper = true;
+        if let Some(config) = config
+            && let Ok(credential) = git2::Cred::credential_helper(config, url, username)
+        {
+            return Ok(credential);
+        }
+    }
+    if allowed.contains(CredentialType::DEFAULT) && !attempts.default {
+        attempts.default = true;
+        return git2::Cred::default();
+    }
+    Err(git2::Error::from_str(&format!(
+        "no credentials accepted for '{url}'; for a private repository, configure a Git \
+         credential helper (for example `gh auth setup-git`) or load the key into an SSH agent"
+    )))
+}
+
+/// Fetch options for package remotes, with the user's Git credentials.
+fn fetch_options<'a>() -> git2::FetchOptions<'a> {
+    let config = git2::Config::open_default().ok();
+    let mut attempts = CredentialAttempts::default();
+    let mut callbacks = git2::RemoteCallbacks::new();
+    callbacks.credentials(move |url, username, allowed| {
+        next_credential(config.as_ref(), &mut attempts, url, username, allowed)
+    });
+    let mut options = git2::FetchOptions::new();
+    options.remote_callbacks(callbacks);
+    options
+}
+
+/// Clones a package repository with the same credentials as [`fetch_repo`].
+pub fn clone_repo(url: &str, path: &std::path::Path) -> Result<Repository, git2::Error> {
+    git2::build::RepoBuilder::new()
+        .fetch_options(fetch_options())
+        .clone(url, path)
+}
+
 pub fn fetch_repo(repo: &git2::Repository) -> Result<(), git2::Error> {
     let mut remote = repo.find_remote(VCS_REMOTE_NAME)?;
-    let mut callbacks = git2::RemoteCallbacks::new();
-    callbacks.credentials(|_url, _username_from_url, _allowed_types| git2::Cred::default());
-
-    let mut fetch_options = git2::FetchOptions::new();
-    fetch_options.remote_callbacks(callbacks);
+    let mut fetch_options = fetch_options();
     fetch_options.download_tags(git2::AutotagOption::All); // Include all tags
 
     remote.fetch(
@@ -306,4 +369,53 @@ pub fn install_revision(package: ResolvedPackage, revision: Oid) -> Result<PathB
     }
 
     Ok(destination)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CredentialAttempts, next_credential};
+    use crate::test_support::TempDir;
+    use git2::CredentialType;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn https_remotes_ask_the_git_credential_helper_once() {
+        let workspace = TempDir::new("credential-helper");
+        let helper = workspace.join("helper");
+        std::fs::write(&helper, "#!/bin/sh\necho username=alice\necho password=secret\n")
+            .expect("helper");
+        std::fs::set_permissions(&helper, std::fs::Permissions::from_mode(0o755))
+            .expect("executable helper");
+        let config_path = workspace.join("gitconfig");
+        std::fs::write(
+            &config_path,
+            format!("[credential]\n\thelper = {}\n", helper.display()),
+        )
+        .expect("git config");
+        let config = git2::Config::open(&config_path).expect("open config");
+
+        let url = "https://example.com/acme/private.git";
+        let mut attempts = CredentialAttempts::default();
+        let credential = next_credential(
+            Some(&config),
+            &mut attempts,
+            url,
+            None,
+            CredentialType::USER_PASS_PLAINTEXT,
+        )
+        .expect("the helper supplies credentials");
+        assert!(credential.has_username());
+
+        // A rejected password must not be offered again forever.
+        assert!(
+            next_credential(
+                Some(&config),
+                &mut attempts,
+                url,
+                None,
+                CredentialType::USER_PASS_PLAINTEXT,
+            )
+            .is_err()
+        );
+    }
 }

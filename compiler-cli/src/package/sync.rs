@@ -484,7 +484,7 @@ impl<'a> Actor<'a> {
             })?;
         } else {
             eprintln!("Cloning package repository '{}'", canonical_url);
-            git2::Repository::clone(canonical_url, &cache_path)
+            git::clone_repo(canonical_url, &cache_path)
                 .map_err(|err| format!("failed to clone '{}': {}", canonical_url, err))?;
         }
 
