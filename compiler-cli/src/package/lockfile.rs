@@ -1,10 +1,9 @@
 pub use compiler::package::lockfile::{
-    LockFile, LockPackage, LockSourceType, canonical_git_cache_key, equivalent, load,
-    lock_relative_path, node_from_git, node_from_path, write,
+    LoadError, LockFile, LockPackage, LockSourceType, equivalent, load, lock_relative_path,
+    node_from_git, node_from_path, store_key, write,
 };
 
 use crate::package::manifest::{ResolvedPackage, ResolvedSource};
-use compiler::package::utils::canonicalize_git_url;
 use std::path::Path;
 
 /// `lock_dir` is the directory holding the lockfile, i.e. the root package.
@@ -14,13 +13,10 @@ pub fn node_from_resolved(package: &ResolvedPackage, lock_dir: &Path) -> Result<
             &package.package.0,
             &lock_relative_path(lock_dir, abs),
         )),
-        ResolvedSource::Git { url, revision, .. } => {
-            let canonical = canonicalize_git_url(url)?;
-            Ok(node_from_git(
-                &package.package.0,
-                &canonical,
-                &revision.to_string(),
-            ))
-        }
+        ResolvedSource::Git { url, revision, .. } => Ok(node_from_git(
+            &package.package.0,
+            url,
+            &revision.to_string(),
+        )),
     }
 }

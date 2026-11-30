@@ -2,7 +2,7 @@ use crate::compile::config::PackageKind;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
-pub const LOCKFILE_VERSION: u32 = 2;
+pub const LOCKFILE_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockFile {
@@ -26,6 +26,12 @@ pub struct LockPackage {
     pub requests: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub revision: Option<String>,
+    /// The exact tag the revision was selected through, such as `v1.2.0`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tag: Option<String>,
+    /// The version that tag names.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree_hash: Option<String>,
     #[serde(default)]
@@ -37,6 +43,8 @@ pub struct LockPackage {
 pub enum LockSourceType {
     Git,
     Path,
+    /// Resolved through the package index (not yet produced).
+    Index,
 }
 
 impl LockFile {
@@ -74,34 +82,53 @@ impl LockFile {
     }
 }
 
-pub fn load(path: &Path) -> Result<Option<LockFile>, String> {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LoadError {
+    /// Written by an older taro; its hashes cannot be checked any more, so it
+    /// has to be regenerated.
+    Outdated(i64),
+    Invalid(String),
+}
+
+impl std::fmt::Display for LoadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            LoadError::Outdated(version) => write!(
+                f,
+                "lockfile version {version} is no longer supported (expected {LOCKFILE_VERSION})"
+            ),
+            LoadError::Invalid(message) => f.write_str(message),
+        }
+    }
+}
+
+pub fn load(path: &Path) -> Result<Option<LockFile>, LoadError> {
     if !path.exists() {
         return Ok(None);
     }
 
-    let text = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed to read lockfile '{}': {}", path.display(), e))?;
-    let value = toml::from_str::<toml::Value>(&text)
-        .map_err(|e| format!("failed to parse lockfile '{}': {}", path.display(), e))?;
+    let invalid = |e: &dyn std::fmt::Display| {
+        LoadError::Invalid(format!("failed to parse lockfile '{}': {}", path.display(), e))
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| {
+        LoadError::Invalid(format!("failed to read lockfile '{}': {}", path.display(), e))
+    })?;
+    let value = toml::from_str::<toml::Value>(&text).map_err(|e| invalid(&e))?;
     let version = value
         .get("version")
         .and_then(toml::Value::as_integer)
-        .ok_or_else(|| {
-            format!(
-                "failed to parse lockfile '{}': missing version",
-                path.display()
-            )
-        })?;
+        .ok_or_else(|| invalid(&"missing version"))?;
+    if version < i64::from(LOCKFILE_VERSION) {
+        return Err(LoadError::Outdated(version));
+    }
     if version != i64::from(LOCKFILE_VERSION) {
-        return Err(format!(
-            "unsupported lockfile version {} (expected {})",
+        return Err(LoadError::Invalid(format!(
+            "unsupported lockfile version {} (expected {}); it was written by a newer taro",
             version, LOCKFILE_VERSION
-        ));
+        )));
     }
 
-    let lock = value
-        .try_into::<LockFile>()
-        .map_err(|e| format!("failed to parse lockfile '{}': {}", path.display(), e))?;
+    let lock = value.try_into::<LockFile>().map_err(|e| invalid(&e))?;
 
     Ok(Some(lock.normalized()))
 }
@@ -164,12 +191,13 @@ pub fn node_from_git(name: &str, canonical_url: &str, revision: &str) -> String 
     short_hash(&hasher.finalize())
 }
 
-pub fn canonical_git_cache_key(package_name: &str, canonical_url: &str) -> String {
+/// The package store directory for `package_name`. Commits are fetched into
+/// one bare repository per package whatever URL they came from, because each
+/// is verified by its tree hash.
+pub fn store_key(package_name: &str) -> String {
     let mut hasher = blake3::Hasher::new();
-    hasher.update(b"repo\0");
+    hasher.update(b"store\0");
     hasher.update(package_name.as_bytes());
-    hasher.update(b"\0");
-    hasher.update(canonical_url.as_bytes());
     short_hash(&hasher.finalize())
 }
 
@@ -206,7 +234,9 @@ mod tests {
             path: None,
             requests: vec!["tag:v1.0.0".into(), "version:^1.0".into()],
             revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
-            tree_hash: Some("blake3:abc".into()),
+            tag: Some("v1.0.0".into()),
+            version: Some("1.0.0".into()),
+            tree_hash: Some("tree1:abc".into()),
             deps: BTreeMap::new(),
         });
         file.package.push(LockPackage {
@@ -219,6 +249,8 @@ mod tests {
             path: Some("/tmp/a".into()),
             requests: vec!["path".into()],
             revision: None,
+            tag: None,
+            version: None,
             tree_hash: None,
             deps: [("b".to_string(), "b".to_string())].into_iter().collect(),
         });
@@ -232,7 +264,7 @@ mod tests {
     }
 
     #[test]
-    fn lockfile_rejects_v1_before_shape_validation() {
+    fn lockfile_reports_older_versions_as_outdated() {
         let root = TempDir::new("lockfile");
         let path = root.join("package.lock");
         std::fs::write(
@@ -242,6 +274,6 @@ mod tests {
         .expect("write v1");
 
         let err = super::load(&path).expect_err("v1 should fail");
-        assert!(err.contains("unsupported lockfile version 1 (expected 2)"));
+        assert_eq!(err, super::LoadError::Outdated(1));
     }
 }

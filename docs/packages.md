@@ -25,13 +25,17 @@ Package kinds are:
 
 ## Manifest
 
-`[package].name` must use exactly `<host>/<author>/<project>`. `kind` defaults
+`[package].name` must use exactly `<host>/<author>/<project>`, in lowercase: a
+package's name is where it lives, and hosts such as GitHub ignore case, so
+`github.com/Acme/App` would otherwise be a second name for the same package.
+`version` is the release the source is, matching its tag. `kind` defaults
 to `executable`. `no_std_prelude = true` disables the automatic `std::prelude`
 scope for bootstrap packages such as std.
 
 ```toml
 [package]
 name = "github.com/acme/app"
+version = "0.1.0"
 kind = "executable"
 
 [require]
@@ -39,22 +43,26 @@ kind = "executable"
 "github.com/acme/local-lib" = { path = "../local-lib", alias = "local" }
 ```
 
-Dependencies support inferred or explicit Git URLs, semantic-version requests,
-tags, branches, commits, aliases, and root-local paths:
+Dependencies support semantic-version requests, tags, branches, commits,
+aliases, and root-local paths:
 
 ```toml
 [require]
 "github.com/acme/a" = "^1.0"
 "github.com/acme/b" = { tag = "v2.1.0" }
-"example.com/acme/c" = { git = "https://example.com/acme/c.git", branch = "main" }
-"github.com/acme/d" = { commit = "0123456789abcdef" }
+"example.com/acme/c" = { git = "git@example.com:acme/c.git", branch = "main" }
+"github.com/acme/d" = { commit = "0123456789abcdef0123456789abcdef01234567" }
 ```
 
 `version`, `tag`, `branch`, and `commit` are mutually exclusive selectors.
-`path` cannot be combined with Git fields. An otherwise empty detailed Git
-dependency uses the remote default branch. Semantic-version requests select
-Git tags such as `1.2.3` or `v1.2.3`; the generated manifest
-`[package].version` field is not used by the resolver.
+`commit` takes a full 40-character SHA. `path` cannot be combined with Git
+fields. An otherwise empty detailed Git dependency uses the remote's default
+branch. Semantic-version requests select Git tags such as `1.2.3` or `v1.2.3`;
+both spellings of one version must point at the same commit.
+
+A package is fetched from the HTTPS URL its name implies. `git` sets a
+different URL, such as SSH, a mirror or a local path. It only says where to
+fetch from, never which commit to use, and only the root manifest may set it.
 
 ## Resolution and Locking
 
@@ -62,9 +70,12 @@ The resolver selects one Git revision per package source that satisfies every
 reachable request. Incompatible requests fail instead of installing multiple
 versions of the same package source.
 
-`package.lock` records resolved revisions, content hashes, dependency tree
-hashes, and the requests satisfied by each package. Path dependencies are
-recorded relative to the lockfile, so a committed lock works in any checkout.
+`package.lock` records each package's revision, the tag it was selected
+through, a hash of its source tree, its dependencies, and the requests it
+satisfies. Path dependencies are recorded relative to the lockfile, so a
+committed lock works in any checkout. Lockfiles from older versions of taro are
+regenerated automatically, except under `--locked` or in CI, which ask for
+`--update-lock`.
 
 - `--locked` requires an existing up-to-date lockfile and never rewrites it.
 - `--update-lock` resolves current requests and refreshes the lockfile.
@@ -81,8 +92,17 @@ Private repositories authenticate the way `git` does: HTTPS remotes use your
 Git credential helpers (for example `gh auth setup-git` or the macOS keychain),
 and SSH remotes use your SSH agent.
 
-Locked Git revisions are reused from the local cache and fetched only when
-missing. Installed dependency contents are verified against their locked hash.
+A dependency's tree may not contain symlinks, submodules, `.git` paths, or two
+paths that differ only in case or Unicode normalization. Installed sources are
+written byte for byte from Git, so no checkout filters or line-ending
+conversion apply.
+
+A locked build whose installed sources match their locked hash uses them
+without fetching anything. Otherwise the locked commit is fetched by its SHA,
+or through its recorded tag if the tag still points at it, and verified
+against the lock before it is installed; a moved tag never changes what a lock
+installs. Only the selected commit is fetched, shallowly where the server
+allows it.
 Concurrent builds share the cache safely: dependency resolution holds a lock on
 it, and an installed revision is never rewritten while other builds read it.
 
