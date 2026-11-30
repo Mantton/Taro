@@ -116,9 +116,14 @@ writes what it validated and the next sync continues. Each release is limited to
 Every line the bot writes is the compact JSON encoding of its entry, fields in order, and the index
 check requires that of every line. A yank therefore changes exactly the `yanked` value.
 
-The repository's identity is checked by name and ID before the sync and by ID after it, but the tags
-themselves are read by name. A name could point elsewhere between the checks only if the original
-repository moved away and back, which only its owner can do, and its owner can already push tags.
+The repository's identity is checked by name and ID before the sync and by ID after it. The tags (names
+and peeled commits) are listed through GitHub's API by the repository's ID, because renaming
+repositories needs different permissions from pushing tags: someone who can only rename could swap two
+names during a sync. Git fetches objects by name, and each release must be the commit the listing
+gives for its tag.
+
+Maintainer blocks are applied and pushed before anything is read from the package's repository, so no
+upstream failure delays a takedown.
 
 Every sync issue ends in a terminal state:
 

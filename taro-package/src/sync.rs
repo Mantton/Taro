@@ -178,11 +178,18 @@ struct Release {
 /// repository at `url` (normally `https://github.com/<owner>/<repo>.git`),
 /// which GitHub reports as `repo`. Writes the package's index file when the
 /// outcome is [`Outcome::Changed`].
+///
+/// `listed` is the repository's tags (name to peeled commit) as GitHub
+/// reports them for `repo.id`. The URL names the repository, which may
+/// briefly resolve elsewhere, so when `listed` is given it alone decides
+/// which releases and yanks exist; the URL only supplies objects, each
+/// checked against the commit listed for its tag.
 pub fn sync_package(
     index_dir: &Path,
     package: &str,
     repo: &GitHubRepo,
     url: &str,
+    listed: Option<BTreeMap<String, Oid>>,
     limits: Limits,
 ) -> Result<Report, Transient> {
     let started = std::time::Instant::now();
@@ -236,8 +243,12 @@ pub fn sync_package(
     let relative = loaded.relative.clone();
 
     let scratch = Scratch::new()?;
-    let refs = match git::list_remote(&scratch.repo, url) {
-        Ok(refs) => refs,
+    let listing = match listed {
+        Some(tags) => Ok(tags),
+        None => git::list_remote(&scratch.repo, url).map(|refs| refs.tags),
+    };
+    let tags = match listing {
+        Ok(tags) => tags,
         Err(e) if flipped.is_empty() => return Err(Transient(e)),
         Err(e) => {
             return stop(&loaded, &flipped, messages, format!(
@@ -250,7 +261,7 @@ pub fn sync_package(
     let mut by_version: BTreeMap<semver::Version, Vec<(String, Oid)>> = BTreeMap::new();
     // `yank/<tag>` yanks the version indexed from exactly `<tag>`.
     let mut yanks: Vec<&str> = Vec::new();
-    for (tag, commit) in &refs.tags {
+    for (tag, commit) in &tags {
         if let Some(released) = tag.strip_prefix("yank/") {
             yanks.push(released);
             continue;
@@ -357,7 +368,22 @@ pub fn sync_package(
             ));
             break;
         }
-        match add_release(index_dir, package, repo, url, &scratch.repo, release, limits)? {
+        let deadline = started + limits.time;
+        let added = match add_release(index_dir, package, repo, url, &scratch.repo, release, limits, deadline) {
+            Ok(added) => added,
+            // Nothing is lost by stopping: keep what was validated and
+            // leave the rest for the next sync.
+            Err(Transient(e)) if !appended.is_empty() || !flipped.is_empty() => {
+                messages.push(format!(
+                    "{e}; request another sync for `{}` and the {} older tags after it",
+                    release.tag,
+                    left - 1
+                ));
+                break;
+            }
+            Err(e) => return Err(e),
+        };
+        match added {
             Ok(entry) => {
                 messages.push(format!("added {} (`{}`)", entry.version, entry.tag));
                 appended.push(entry);
@@ -431,28 +457,32 @@ fn add_release(
     store: &Repository,
     release: &Release,
     limits: Limits,
+    deadline: std::time::Instant,
 ) -> Result<Result<index::Entry, String>, Transient> {
     let tag_ref = format!("refs/tags/{}", release.tag);
-    if let Err(e) = git::fetch_limited(
+    match git::fetch_limited(
         store,
         url,
         &format!("+{tag_ref}:{tag_ref}"),
         true,
         Some(limits.fetch_bytes),
+        Some(deadline),
     ) {
-        if e.code() == git2::ErrorCode::User {
+        Ok(()) => {}
+        Err(git::FetchError::TooLarge) => {
             return Ok(Err(format!(
                 "its commit is larger than {} MiB to download",
                 limits.fetch_bytes >> 20
             )));
         }
-        return Err(Transient(format!("cannot fetch `{}`: {e}", release.tag)));
+        Err(e) => return Err(Transient(format!("cannot fetch `{}`: {e}", release.tag))),
     }
-    let fetched = store
+    let reference = store
         .find_reference(&tag_ref)
-        .and_then(|reference| reference.peel_to_commit())
-        .map_err(|e| Transient(format!("cannot read `{}`: {e}", release.tag)))?
-        .id();
+        .map_err(|e| Transient(format!("cannot read `{}`: {e}", release.tag)))?;
+    let Ok(fetched) = reference.peel_to_commit().map(|commit| commit.id()) else {
+        return Ok(Err("the tag does not point at a commit".to_string()));
+    };
     if fetched != release.commit {
         return Ok(Err(
             "the tag moved during the sync; request another sync".to_string()
@@ -1136,6 +1166,7 @@ mod tests {
                 PACKAGE,
                 &self.repo,
                 self.upstream.to_str().unwrap(),
+                None,
                 limits,
             )
             .expect("no transient failure")
@@ -1679,6 +1710,7 @@ mod tests {
             PACKAGE,
             &fixture.repo,
             fixture.upstream.to_str().unwrap(),
+            None,
             Limits::default(),
         );
         assert!(unreachable.is_err());
@@ -1738,7 +1770,9 @@ mod tests {
     }
 
     impl GitDaemon {
-        fn serve(dir: &Path) -> GitDaemon {
+        /// None when `git daemon` is not installed (some Linux
+        /// distributions package it separately).
+        fn serve(dir: &Path) -> Option<GitDaemon> {
             let port = std::net::TcpListener::bind("127.0.0.1:0")
                 .unwrap()
                 .local_addr()
@@ -1759,14 +1793,18 @@ mod tests {
                 .stdout(std::process::Stdio::null())
                 .stderr(std::process::Stdio::null())
                 .spawn()
-                .expect("git daemon");
+                .expect("git");
+            let mut daemon = GitDaemon {
+                child,
+                pid_file,
+                port,
+            };
             for _ in 0..100 {
                 if std::net::TcpStream::connect(("127.0.0.1", port)).is_ok() {
-                    return GitDaemon {
-                        child,
-                        pid_file,
-                        port,
-                    };
+                    return Some(daemon);
+                }
+                if daemon.child.try_wait().unwrap().is_some() && !daemon.pid_file.exists() {
+                    return None;
                 }
                 std::thread::sleep(std::time::Duration::from_millis(50));
             }
@@ -1801,7 +1839,10 @@ mod tests {
             .collect();
         std::fs::write(fixture.upstream.join("noise.bin"), noise).unwrap();
         fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
-        let daemon = GitDaemon::serve(fixture.upstream.parent().unwrap());
+        let Some(daemon) = GitDaemon::serve(fixture.upstream.parent().unwrap()) else {
+            eprintln!("skipped: `git daemon` is not installed");
+            return;
+        };
         let url = format!("git://127.0.0.1:{}/upstream", daemon.port);
         let sync = |fetch_bytes| {
             sync_package(
@@ -1809,6 +1850,7 @@ mod tests {
                 PACKAGE,
                 &fixture.repo,
                 &url,
+                None,
                 Limits {
                     fetch_bytes,
                     ..Limits::default()
@@ -1821,5 +1863,81 @@ mod tests {
         assert!(mentions(&capped, "to download"), "{capped:?}");
         let allowed = sync(1 << 20);
         assert_eq!(allowed.outcome, Outcome::Changed, "{allowed:?}");
+    }
+
+    #[test]
+    fn listed_tags_alone_decide_releases_and_yanks() {
+        // The name resolves to a repository whose tags differ from the
+        // listing GitHub gave for the pinned ID.
+        let fixture = fixture("bot-listed");
+        let listed_commit = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        let sync = |listed: &[(&str, Oid)]| {
+            let listed = listed
+                .iter()
+                .map(|(tag, commit)| (tag.to_string(), *commit))
+                .collect();
+            sync_package(
+                &fixture.index,
+                PACKAGE,
+                &fixture.repo,
+                fixture.upstream.to_str().unwrap(),
+                Some(listed),
+                Limits::default(),
+            )
+            .unwrap()
+        };
+        assert_eq!(sync(&[("v1.0.0", listed_commit)]).outcome, Outcome::Changed);
+
+        // A yank tag only the URL's repository has is ignored.
+        fixture.tag("yank/v1.0.0", listed_commit);
+        let ignored = sync(&[("v1.0.0", listed_commit)]);
+        assert_eq!(ignored.outcome, Outcome::NoOp, "{ignored:?}");
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), false)]);
+
+        // A release the URL serves with different content is refused.
+        fixture.release("v1.1.0", &manifest(PACKAGE, "1.1.0", ""));
+        let refused = sync(&[("v1.0.0", listed_commit), ("v1.1.0", listed_commit)]);
+        assert!(mentions(&refused, "the tag moved"), "{refused:?}");
+        assert_eq!(fixture.versions().len(), 1);
+    }
+
+    #[test]
+    fn a_failed_fetch_keeps_releases_already_validated() {
+        let fixture = fixture("bot-fetch-fails");
+        let first = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        let second = fixture.release("v2.0.0", &manifest(PACKAGE, "2.0.0", ""));
+        // Tags are examined newest first: v2.0.0 validates, then v1.5.0,
+        // which the URL does not serve, fails to fetch.
+        let listed = [
+            ("v2.0.0".to_string(), second),
+            ("v1.5.0".to_string(), first),
+            ("v1.0.0".to_string(), first),
+        ]
+        .into_iter()
+        .collect();
+        let report = sync_package(
+            &fixture.index,
+            PACKAGE,
+            &fixture.repo,
+            fixture.upstream.to_str().unwrap(),
+            Some(listed),
+            Limits::default(),
+        )
+        .unwrap();
+        assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
+        assert!(mentions(&report, "request another sync for `v1.5.0`"), "{report:?}");
+        assert_eq!(fixture.versions(), [("2.0.0".to_string(), false)]);
+    }
+
+    #[test]
+    fn tags_on_trees_are_refused_not_retried() {
+        let fixture = fixture("bot-tree-tag");
+        let commit = fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", ""));
+        let tree = fixture.upstream().find_commit(commit).unwrap().tree_id();
+        fixture.tag("v2.0.0", tree);
+        let report = fixture.sync();
+        assert_eq!(report.outcome, Outcome::Changed, "{report:?}");
+        assert!(mentions(&report, "does not point at a commit"), "{report:?}");
+        assert_eq!(fixture.versions(), [("1.0.0".to_string(), false)]);
     }
 }

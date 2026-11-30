@@ -1,14 +1,16 @@
 //! The package index's sync bot, run by the index repository's workflows.
 //!
 //! ```text
-//! taro-index-sync sync --index <dir> --package <name> --repo-id <id> --repo-name <owner/repo> [--url <git url>]
+//! taro-index-sync sync --index <dir> --package <name> --repo-id <id> --repo-name <owner/repo> [--tags <file>] [--url <git url>]
 //! taro-index-sync block --index <dir> --package <name>
 //! taro-index-sync check --index <dir> [--head <commit>] [--base <commit>] [--unchanged]
 //! ```
 //!
 //! `sync` prints one JSON object, `{"outcome": "changed" | "noop" | "rejected",
 //! "messages": [...]}`, and exits 0; a failure worth retrying exits 75 with
-//! the reason on stderr. `check` prints each problem and exits 1 if any;
+//! the reason on stderr. `--tags` names a JSON object of the repository's
+//! tags (name to peeled commit) listed by repository ID, which then alone
+//! decides the releases and yanks. `check` prints each problem and exits 1 if any;
 //! `--unchanged` also requires package files to equal the base's, for pull
 //! requests.
 
@@ -16,12 +18,19 @@ use std::{collections::HashMap, path::PathBuf, process::ExitCode};
 use taro_package::sync::{self, GitHubRepo, Limits, Policy};
 
 const USAGE: &str = "usage:
-  taro-index-sync sync --index <dir> --package <name> --repo-id <id> --repo-name <owner/repo> [--url <git url>]
+  taro-index-sync sync --index <dir> --package <name> --repo-id <id> --repo-name <owner/repo> [--tags <file>] [--url <git url>]
   taro-index-sync block --index <dir> --package <name>
   taro-index-sync check --index <dir> [--head <commit>] [--base <commit>] [--unchanged]";
 const TRANSIENT: u8 = 75;
 
 fn main() -> ExitCode {
+    // Bound a stalled connection, which no download callback sees. Set
+    // before libgit2 is used anywhere else.
+    // SAFETY: no other thread exists yet.
+    unsafe {
+        let _ = git2::opts::set_server_connect_timeout_in_milliseconds(30_000);
+        let _ = git2::opts::set_server_timeout_in_milliseconds(60_000);
+    }
     let args: Vec<String> = std::env::args().skip(1).collect();
     let Some((command, rest)) = args.split_first() else {
         return usage("missing a command");
@@ -59,12 +68,17 @@ fn main() -> ExitCode {
             let Ok(id) = id.parse() else {
                 return usage("--repo-id must be a number");
             };
+            let listed = match take(&mut flags, "tags").map(|path| read_tags(&path)) {
+                None => None,
+                Some(Ok(tags)) => Some(tags),
+                Some(Err(e)) => return usage(&e),
+            };
             let url = take(&mut flags, "url").unwrap_or_else(|| format!("https://{package}.git"));
             if let Some(extra) = flags.keys().next() {
                 return usage(&format!("unknown flag --{extra}"));
             }
             let repo = GitHubRepo { id, full_name };
-            report(sync::sync_package(&index, &package, &repo, &url, Limits::default()))
+            report(sync::sync_package(&index, &package, &repo, &url, listed, Limits::default()))
         }
         "block" => {
             let Some(package) = take(&mut flags, "package") else {
@@ -102,6 +116,22 @@ fn main() -> ExitCode {
         }
         other => usage(&format!("unknown command '{other}'")),
     }
+}
+
+/// Reads `--tags`: a JSON object from tag name to peeled commit.
+fn read_tags(path: &str) -> Result<std::collections::BTreeMap<String, git2::Oid>, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cannot read {path}: {e}"))?;
+    let tags: std::collections::BTreeMap<String, String> =
+        serde_json::from_str(&text).map_err(|e| format!("{path} is not a JSON object: {e}"))?;
+    tags.into_iter()
+        .map(|(tag, commit)| {
+            let oid = git2::Oid::from_str(&commit)
+                .ok()
+                .filter(|_| commit.len() == 40)
+                .ok_or_else(|| format!("{path}: '{commit}' is not a commit ID"))?;
+            Ok((tag, oid))
+        })
+        .collect()
 }
 
 /// Prints a report as JSON, or exits 75 for a transient failure.

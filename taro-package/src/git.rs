@@ -197,34 +197,65 @@ pub fn fetch(
     refspec: &str,
     shallow: bool,
 ) -> Result<(), git2::Error> {
-    fetch_limited(store, url, refspec, shallow, None)
+    fetch_limited(store, url, refspec, shallow, None, None).map_err(|e| match e {
+        FetchError::Git(e) => e,
+        other => git2::Error::from_str(&other.to_string()),
+    })
 }
 
-/// [`fetch`], aborting once more than `max_bytes` have been received. An
-/// abort is reported as an error with [`git2::ErrorCode::User`].
+/// Why [`fetch_limited`] failed.
+#[derive(Debug)]
+pub enum FetchError {
+    /// More than the allowed bytes arrived.
+    TooLarge,
+    /// The deadline passed during the download.
+    TimedOut,
+    Git(git2::Error),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            FetchError::TooLarge => write!(f, "the download exceeded its size limit"),
+            FetchError::TimedOut => write!(f, "the download ran out of time"),
+            FetchError::Git(e) => e.fmt(f),
+        }
+    }
+}
+
+/// [`fetch`], aborting once more than `max_bytes` have been received or
+/// `deadline` has passed. libgit2 only checks between received chunks; its
+/// server timeouts bound a stalled connection.
 pub fn fetch_limited(
     store: &Repository,
     url: &str,
     refspec: &str,
     shallow: bool,
     max_bytes: Option<usize>,
-) -> Result<(), git2::Error> {
+    deadline: Option<std::time::Instant>,
+) -> Result<(), FetchError> {
     use std::sync::{
         Arc,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicU8, Ordering},
     };
-    let exceeded = Arc::new(AtomicBool::new(false));
-    let mut remote = store.remote_anonymous(url)?;
+    const TOO_LARGE: u8 = 1;
+    const TIMED_OUT: u8 = 2;
+    let stopped = Arc::new(AtomicU8::new(0));
+    let mut remote = store.remote_anonymous(url).map_err(FetchError::Git)?;
     let mut options = git2::FetchOptions::new();
     let mut callbacks = remote_callbacks();
-    if let Some(max_bytes) = max_bytes {
-        let exceeded = exceeded.clone();
+    if max_bytes.is_some() || deadline.is_some() {
+        let stopped = stopped.clone();
         callbacks.transfer_progress(move |progress| {
-            let within = progress.received_bytes() <= max_bytes;
-            if !within {
-                exceeded.store(true, Ordering::Relaxed);
-            }
-            within
+            let reason = if max_bytes.is_some_and(|max| progress.received_bytes() > max) {
+                TOO_LARGE
+            } else if deadline.is_some_and(|deadline| std::time::Instant::now() > deadline) {
+                TIMED_OUT
+            } else {
+                return true;
+            };
+            stopped.store(reason, Ordering::Relaxed);
+            false
         });
     }
     options.remote_callbacks(callbacks);
@@ -233,18 +264,15 @@ pub fn fetch_limited(
         options.depth(1);
     }
     // libgit2 reports an abort from the callback as a generic callback
-    // error, so the flag tells it apart from a network failure.
+    // error, so the flag says why it stopped.
     if let Err(e) = remote.fetch(&[refspec], Some(&mut options), None) {
-        if exceeded.load(Ordering::Relaxed) {
-            return Err(git2::Error::new(
-                git2::ErrorCode::User,
-                git2::ErrorClass::Callback,
-                format!("the download exceeded {} bytes", max_bytes.unwrap_or_default()),
-            ));
-        }
-        return Err(e);
+        return Err(match stopped.load(Ordering::Relaxed) {
+            TOO_LARGE => FetchError::TooLarge,
+            TIMED_OUT => FetchError::TimedOut,
+            _ => FetchError::Git(e),
+        });
     }
-    remote.disconnect()
+    remote.disconnect().map_err(FetchError::Git)
 }
 
 /// Accepts `1.2.3` or `v1.2.3`.

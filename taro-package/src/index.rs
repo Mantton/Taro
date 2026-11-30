@@ -467,7 +467,7 @@ pub fn describe(repo: &Repository, name: &str, tag: &str) -> Result<Entry, Strin
 
 #[cfg(test)]
 mod tests {
-    use super::{Dependency, same_dependencies};
+    use super::{Dependency, Entry, same_dependencies};
 
     fn dep(name: &str, req: &str, alias: &str) -> Dependency {
         Dependency {
@@ -497,5 +497,27 @@ mod tests {
             &[dep("github.com/acme/io", "not a req", "io")],
             &[io.clone()]
         ));
+    }
+
+    /// Published lines must be exactly this encoding (the index check and
+    /// the sync bot both require it), so changing it breaks every index.
+    #[test]
+    fn the_line_encoding_never_changes() {
+        let entry = Entry {
+            schema: 1,
+            version: "1.2.0".into(),
+            tag: "v1.2.0".into(),
+            commit: "c".repeat(40),
+            tree_hash: "tree1:ab".into(),
+            deps: vec![dep("github.com/acme/io", "^0.3", "io")],
+            repo_id: Some(123),
+            yanked: false,
+        };
+        let line = format!(
+            r#"{{"schema":1,"version":"1.2.0","tag":"v1.2.0","commit":"{}","tree_hash":"tree1:ab","deps":[{{"name":"github.com/acme/io","req":"^0.3","alias":"io"}}],"repo_id":123,"yanked":false}}"#,
+            "c".repeat(40)
+        );
+        assert_eq!(serde_json::to_string(&entry).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Entry>(&line).unwrap(), entry);
     }
 }
