@@ -77,6 +77,10 @@ cache, outside the SDK, so a read-only or system-wide installation works and
 upgrades keep it: `$TARO_CACHE` if set, otherwise `$XDG_CACHE_HOME/taro`, then
 `~/Library/Caches/taro` on macOS or `~/.cache/taro` elsewhere.
 
+Private repositories authenticate the way `git` does: HTTPS remotes use your
+Git credential helpers (for example `gh auth setup-git` or the macOS keychain),
+and SSH remotes use your SSH agent.
+
 Locked Git revisions are reused from the local cache and fetched only when
 missing. Installed dependency contents are verified against their locked hash.
 
