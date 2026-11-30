@@ -452,7 +452,7 @@ mod tests {
             fn __gc__thread_detach();
         }
         crate::test_support::analyze_native_class_fixture(
-            "struct ClassHandle { owner: *const uint8 }\nfunc __classAllocatePayload[P](_ value: P) -> ClassHandle { loop {} }\nclass Base[T] { value: T }\nclass Child[T]: Base[T] { extra: int64 }\nstruct Cases { small: Child[int32]; large: Child[[int64; 4]]; referenced: Child[*const int32] }\nfunc main() {}",
+            "struct ClassHandle { owner: *const uint8 }\nfunc __classAllocatePayload[P](_ value: P) -> ClassHandle { loop {} }\nclass Base[T] { value: T }\nclass Child[T]: Base[T] { extra: int64 }\nstruct Cases { small: Child[int32]; large: Child[[int64; 256]]; referenced: Child[*const int32] }\nfunc main() {}",
             &[],
             &[(hir::StdItem::ClassHandle, "ClassHandle")],
             |package, bodies, gcx| {
@@ -547,6 +547,9 @@ mod tests {
                             .offset_of_element(&target_layout, 2)
                             .unwrap() as usize,
                     ));
+                    // `large` is past every target's indirect-argument
+                    // threshold (2 KiB off AArch64), so each host covers both
+                    // the direct and the indirect constructor path.
                     assert_eq!(
                         matches!(abi.args[0].mode, abi::PassMode::Indirect { .. }),
                         index == 1
@@ -620,7 +623,7 @@ mod tests {
                 for (index, (source_extra, value_offset, extra_offset)) in
                     layouts.into_iter().enumerate()
                 {
-                    let mut source = [10_i64, 20, 30, 40, 50, 60, 70, 80];
+                    let mut source: Vec<i64> = (1..=264).map(|i| i * 10).collect();
                     if index == 2 {
                         source[0] = (&*reference_target as *const i32) as i64;
                     }
@@ -648,10 +651,8 @@ mod tests {
                         if index == 0 {
                             assert_eq!(*object.add(value_offset).cast::<i32>(), 10);
                         } else if index == 1 {
-                            assert_eq!(
-                                *object.add(value_offset).cast::<[i64; 4]>(),
-                                [10, 20, 30, 40]
-                            );
+                            let expected: [i64; 256] = std::array::from_fn(|i| (i as i64 + 1) * 10);
+                            assert_eq!(*object.add(value_offset).cast::<[i64; 256]>(), expected);
                         } else {
                             let reference = *object.add(value_offset).cast::<*const i32>();
                             assert_eq!(reference, &*reference_target as *const i32);

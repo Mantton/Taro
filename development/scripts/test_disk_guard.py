@@ -142,3 +142,21 @@ class DiskGuardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class AutomaticGuardTests(unittest.TestCase):
+    def enforced(self, environment: dict[str, str]) -> bool:
+        clean = {key: value for key, value in os.environ.items()
+                 if key not in ("CI", "TARO_DISK_GUARD")}
+        with patch.dict(os.environ, {**clean, **environment}, clear=True), \
+                patch.object(disk_guard, "guard", return_value=(0, [])) as guard:
+            disk_guard.enforce()
+        return guard.called
+
+    def test_build_scripts_apply_the_budget_on_development_machines(self) -> None:
+        self.assertTrue(self.enforced({}))
+        self.assertFalse(self.enforced({"TARO_DISK_GUARD": "0"}))
+
+    def test_build_scripts_skip_the_budget_on_ci_unless_asked(self) -> None:
+        self.assertFalse(self.enforced({"CI": "true"}))
+        self.assertTrue(self.enforced({"CI": "true", "TARO_DISK_GUARD": "1"}))

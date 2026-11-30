@@ -1350,10 +1350,11 @@ fn compile_link_run_with_metadata<'gcx>(
     )
     .unwrap_or_else(|_| panic!("GC source emitter"));
     emitter.gc_metadata_test_hook = hook;
+    // The image is linked as a shared library and loaded into this process.
     emitter.target_machine = gcx
         .store
         .target_layout
-        .create_target_machine(
+        .create_pic_target_machine(
             gcx.dcx(),
             if optimized {
                 BuildProfile::Release
@@ -1438,7 +1439,12 @@ void fixture_gc_noop(void) {}
 "#,
     )
     .unwrap();
-    let mut linker = std::process::Command::new("clang");
+    // The C compiler that `taro` itself links native Linux programs with.
+    let mut linker = std::process::Command::new(if cfg!(target_os = "linux") {
+        "cc"
+    } else {
+        "clang"
+    });
     linker.arg(if cfg!(target_os = "macos") {
         "-dynamiclib"
     } else {
@@ -1449,6 +1455,9 @@ void fixture_gc_noop(void) {}
     }
     linker
         .arg(&shim)
+        // The C fixture joins a shared library; Linux compilers may default
+        // to position-dependent code.
+        .arg("-fPIC")
         .arg("-funwind-tables")
         .arg(&runtime)
         .arg("-o")
@@ -1462,7 +1471,11 @@ void fixture_gc_noop(void) {}
             "CoreFoundation",
         ]);
     } else {
-        linker.args(["-ldl", "-lpthread", "-lm"]);
+        // Taro emits GC metadata offsets to its functions as 64-bit
+        // PC-relative words. Executables resolve them at link time, but in a
+        // shared library default-visibility functions stay preemptible and
+        // glibc's loader rejects the resulting dynamic R_X86_64_PC64.
+        linker.args(["-Wl,-Bsymbolic", "-ldl", "-lpthread", "-lm"]);
     }
     let linked = linker.output().unwrap();
     assert!(
@@ -1470,9 +1483,37 @@ void fixture_gc_noop(void) {}
         "GC source link: {}",
         String::from_utf8_lossy(&linked.stderr)
     );
-    inkwell::support::load_library_permanently(&library).unwrap();
-    let address =
-        inkwell::support::search_for_address_of_symbol(&name).expect("source GC entry symbol");
+    // Load through the platform loader directly: LLVM's wrapper drops the
+    // loader's message, and its process-wide symbol search could resolve a
+    // same-named entry from an earlier fixture library.
+    unsafe extern "C" {
+        fn dlopen(path: *const std::ffi::c_char, flags: std::ffi::c_int) -> *mut std::ffi::c_void;
+        fn dlsym(
+            handle: *mut std::ffi::c_void,
+            symbol: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_void;
+        fn dlerror() -> *const std::ffi::c_char;
+    }
+    const RTLD_NOW: std::ffi::c_int = 2;
+    let loader_error = || unsafe {
+        let message = dlerror();
+        if message.is_null() {
+            String::from("unknown loader error")
+        } else {
+            std::ffi::CStr::from_ptr(message).to_string_lossy().into_owned()
+        }
+    };
+    let path = std::ffi::CString::new(library.as_os_str().as_encoded_bytes()).unwrap();
+    let handle = unsafe { dlopen(path.as_ptr(), RTLD_NOW) };
+    assert!(
+        !handle.is_null(),
+        "load GC source library {}: {}",
+        library.display(),
+        loader_error()
+    );
+    let symbol = std::ffi::CString::new(name.as_str()).unwrap();
+    let address = unsafe { dlsym(handle, symbol.as_ptr()) };
+    assert!(!address.is_null(), "source GC entry symbol: {}", loader_error());
     let run: unsafe extern "C" fn() -> i32 = unsafe { std::mem::transmute(address) };
     unsafe { run() }
 }

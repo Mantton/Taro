@@ -5,6 +5,9 @@
 # GitHub's oldest macOS runner is 15, so the floor is enforced by build_dist.py. LLVM is built from source by
 # build_llvm.py once per platform and cached until that script changes.
 #
+# It runs on every push to main, weekly, by hand, and on pull requests that
+# change the distribution scripts. The test suites run in test.yml.
+#
 # Pushing a `v*` tag additionally assembles a draft prerelease with every
 # archive, its checksum, SHA256SUMS and install.sh; a maintainer publishes it.
 
@@ -12,11 +15,16 @@ name: SDK
 
 on:
   push:
-    branches: [main, feat/distribution]
+    branches: [main]
     tags: ["v*"]
+  schedule:
+    # Mondays at 06:00 UTC, so a regression in a runner image or an
+    # upstream download shows up even in a quiet week.
+    - cron: "0 6 * * 1"
   pull_request:
     paths:
       - ".github/workflows/sdk.yml"
+      - ".github/actions/toolchain/**"
       - "development/scripts/build_*.py"
       - "development/scripts/package_sdk.py"
       - "development/scripts/smoke_sdk.py"
@@ -34,9 +42,6 @@ permissions:
 env:
   RUST_TOOLCHAIN: nightly-2026-07-27
   CARGO_TERM_COLOR: always
-  # The 15 GiB budget is for development checkouts; runners hold LLVM too.
-  TARO_DISK_LIMIT_GIB: "40"
-  TARO_DISK_TARGET_GIB: "30"
 
 jobs:
   build:
@@ -62,64 +67,14 @@ jobs:
     steps:
       - uses: actions/checkout@v7
 
-      - name: Install build tools (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          # OpenSSL's Configure (built by openssl-src for libgit2) needs Perl
-          # core modules the image's minimal Perl lacks; `perl` has them all.
-          dnf install -y --quiet perl
-          /opt/python/cp312-cp312/bin/python -m pip install --quiet cmake ninja
-          echo "/opt/python/cp312-cp312/bin" >> "$GITHUB_PATH"
-          ln -sf /opt/python/cp312-cp312/bin/python /usr/local/bin/python3
-
-      - name: Install build tools (macOS)
-        if: runner.os == 'macOS'
-        run: brew install ninja
-
-      - name: Install Rust
-        run: |
-          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
-            | sh -s -- -y --profile minimal --default-toolchain "$RUST_TOOLCHAIN" --component llvm-tools
-          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
-
-      # Keyed on the LLVM version and build options, not the script text, so
-      # editing build_llvm.py does not force an hour-long rebuild.
-      - name: LLVM cache key
-        id: llvm-key
-        run: echo "key=llvm-${{ matrix.platform }}-$(python3 -B development/scripts/build_llvm.py --print-cache-key)" >> "$GITHUB_OUTPUT"
-
-      - name: Restore LLVM
-        id: llvm
-        uses: actions/cache/restore@v6
+      - uses: ./.github/actions/toolchain
         with:
-          path: target/sdk-llvm/${{ matrix.platform }}
-          key: ${{ steps.llvm-key.outputs.key }}
-
-      - name: Build LLVM
-        if: steps.llvm.outputs.cache-hit != 'true'
-        run: |
-          jobs=$(python3 -c 'import os; print(os.cpu_count())')
-          python3 -B development/scripts/build_llvm.py \
-            --prefix "$PWD/target/sdk-llvm/${{ matrix.platform }}" --jobs "$jobs"
-
-      # Saved right away, so a later failing step does not discard the build.
-      - name: Save LLVM
-        if: steps.llvm.outputs.cache-hit != 'true'
-        uses: actions/cache/save@v6
-        with:
-          path: target/sdk-llvm/${{ matrix.platform }}
-          key: ${{ steps.llvm-key.outputs.key }}
+          platform: ${{ matrix.platform }}
 
       - name: Build SDK
         run: |
-          # The runtime archive holds bitcode from rustc's LLVM, which Xcode's
-          # nm cannot read; the runtime manifest check lists symbols with
-          # the llvm-nm that matches rustc.
-          host=$(rustc -vV | sed -n 's/^host: //p')
-          export TARO_NM="$(rustc --print sysroot)/lib/rustlib/$host/bin/llvm-nm"
           python3 -B development/scripts/build_dist.py --sdk \
-            --llvm-prefix "$PWD/target/sdk-llvm/${{ matrix.platform }}" \
-            --dist-dir "$PWD/target/sdk-dist/taro"
+            --llvm-prefix "$LLVM_PREFIX" --dist-dir "$PWD/target/sdk-dist/taro"
 
       - name: Package SDK
         run: |

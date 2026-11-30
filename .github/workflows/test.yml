@@ -1,0 +1,114 @@
+# The development checks for every pull request and every push to main. Each
+# suite runs as its own job on each platform, so the suites run in parallel
+# and one failure does not hide the others:
+#
+#   cargo        development script tests and the workspace's Cargo tests
+#   incremental  taro-bin's incremental build tests against a fresh SDK
+#   std          std package tests and the std/LTO smoke stages
+#   language     the language test fixtures
+#   lsp          the language server's own Cargo workspace
+#
+# `development/scripts/test_all.py` still runs all of them in one go locally.
+# The jobs use the portable LLVM that sdk.yml builds, from the same cache.
+# Linux runs in manylinux_2_28, where that LLVM was built, so the compiler
+# links it with the same C++ runtime.
+
+name: Test
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUST_TOOLCHAIN: nightly-2026-07-27
+  CARGO_TERM_COLOR: always
+  # As in the SDK build, so no job depends on the image's zlib headers.
+  LIBZ_SYS_STATIC: "1"
+
+jobs:
+  test:
+    name: ${{ matrix.platform }} / ${{ matrix.suite }}
+    runs-on: ${{ matrix.runner }}
+    container: ${{ matrix.container }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-arm64, linux-x86_64]
+        suite: [cargo, incremental, std, language, lsp]
+        include:
+          - platform: macos-arm64
+            runner: macos-15
+            container: ""
+          - platform: linux-x86_64
+            runner: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
+    steps:
+      - uses: actions/checkout@v7
+
+      # Development builds link git2 against the system OpenSSL, as on a
+      # contributor's machine; only the SDK build vendors it.
+      - name: Install OpenSSL headers (Linux)
+        if: runner.os == 'Linux'
+        run: dnf install -y --quiet openssl-devel
+
+      - uses: ./.github/actions/toolchain
+        with:
+          platform: ${{ matrix.platform }}
+
+      # Dependencies only: workspace crates change on most pull requests.
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.platform }}-${{ matrix.suite }}
+          workspaces: ${{ matrix.suite == 'lsp' && 'taro-lsp -> target' || '. -> target' }}
+
+      - name: Test ${{ matrix.suite }}
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          jobs=$(python3 -c 'import os; print(os.cpu_count())')
+          skip_all="--skip-cargo-tests --skip-compile-std --skip-bitcode-smoke --skip-lto-smoke --skip-std-package-tests --skip-language-tests"
+          case "$SUITE" in
+            cargo)
+              python3 -B development/scripts/test_all.py --skip-build-dist $skip_all
+              # taro-bin's only tests are the incremental ones, which need an SDK.
+              cargo test --locked --workspace --exclude taro-bin
+              ;;
+            incremental)
+              dist="$RUNNER_TEMP/taro-dist"
+              python3 -B development/scripts/build_dist.py --dist-dir "$dist"
+              # Release, like the SDK just built, so Cargo reuses that build;
+              # a debug compiler makes these tests several times slower. The
+              # macOS build pins the deployment target, so match it here.
+              if [ "$RUNNER_OS" = macOS ]; then
+                export MACOSX_DEPLOYMENT_TARGET=$(cd development/scripts && python3 -B -c \
+                  'import build_dist; print(build_dist.MACOS_DEPLOYMENT_TARGET)')
+              fi
+              TARO_HOME="$dist" cargo test --locked --release -p taro-bin --test incremental_root
+              ;;
+            std)
+              python3 -B development/scripts/test_all.py --disposable-dist \
+                --skip-cargo-tests --skip-language-tests
+              ;;
+            language)
+              python3 -B development/scripts/test_all.py --disposable-dist --jobs "$jobs" \
+                --skip-cargo-tests --skip-compile-std --skip-bitcode-smoke \
+                --skip-lto-smoke --skip-std-package-tests
+              ;;
+            lsp)
+              cargo test --locked --manifest-path taro-lsp/Cargo.toml
+              ;;
+          esac
+
+      - name: Disk usage
+        if: always()
+        run: df -h . || true

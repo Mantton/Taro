@@ -88,6 +88,9 @@ fn directory_contains(root: &Path, file_name: &str) -> bool {
 fn run_taro(dist: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_taro-bin"))
         .env("TARO_HOME", dist)
+        // `CI` makes package commands require a lockfile; these fixture
+        // packages are created without one.
+        .env_remove("CI")
         .args(args)
         .output()
         .expect("run taro")
@@ -1132,6 +1135,7 @@ func main() {
                 .env("TARO_HOME", &dist)
                 .env("TARO_WORKERS", "1")
                 .env("TARO_GC_STRESS", "1")
+                .env_remove("CI")
                 .args([
                     "run",
                     &project.0.to_string_lossy(),

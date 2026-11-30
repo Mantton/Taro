@@ -92,6 +92,7 @@ pub fn run(launch: Launch, installed_std: Option<PathBuf>) -> Result<()> {
         std_workspace: None,
         waiting: Vec::new(),
         trace_analysis: std::env::var_os("TARO_LSP_TRACE_ANALYSIS").is_some(),
+        policy: analysis_policy(),
     };
     if let Some(folders) = init.workspace_folders {
         for folder in folders {
@@ -110,6 +111,20 @@ pub fn run(launch: Launch, installed_std: Option<PathBuf>) -> Result<()> {
     result
 }
 
+/// `TARO_LSP_ANALYSIS_TIMEOUT_SECS` raises the analysis deadline for slow
+/// hosts, such as a debug-build server checking the SDK's std from source.
+fn analysis_policy() -> Policy {
+    let mut policy = Policy::default();
+    if let Some(seconds) = std::env::var("TARO_LSP_ANALYSIS_TIMEOUT_SECS")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .filter(|&seconds| seconds > 0)
+    {
+        policy.timeout = Duration::from_secs(seconds);
+    }
+    policy
+}
+
 struct Server {
     launch: Launch,
     installed_std: Option<PathBuf>,
@@ -122,6 +137,7 @@ struct Server {
     std_workspace: Option<StdWorkspace>,
     waiting: Vec<EditorQuery>,
     trace_analysis: bool,
+    policy: Policy,
 }
 
 struct StdWorkspace {
@@ -172,7 +188,7 @@ impl Server {
         if path.join(MANIFEST_FILE).is_file() || path.join(SOURCE_DIRECTORY).is_dir() {
             self.workspaces
                 .entry(path.clone())
-                .or_insert_with(|| Supervisor::new(path, self.launch.clone(), Policy::default()));
+                .or_insert_with(|| Supervisor::new(path, self.launch.clone(), self.policy));
         }
     }
 
@@ -374,7 +390,7 @@ impl Server {
         let now = Instant::now();
         // The first request from an SDK file may wait for a full source check.
         let timeout = if self.is_installed_std(&path) {
-            Policy::default().timeout
+            self.policy.timeout
         } else {
             REQUEST_TIMEOUT
         };
@@ -482,7 +498,7 @@ impl Server {
                             supervisor: Supervisor::new(
                                 root.clone(),
                                 self.launch.clone(),
-                                Policy::default(),
+                                self.policy,
                             ),
                             disk_digest: None,
                             idle_until: None,
@@ -505,8 +521,9 @@ impl Server {
                     } else {
                         let root = self.analysis_root(&path);
                         let launch = &self.launch;
+                        let policy = self.policy;
                         let supervisor = self.workspaces.entry(root.clone()).or_insert_with(|| {
-                            Supervisor::new(root, launch.clone(), Policy::default())
+                            Supervisor::new(root, launch.clone(), policy)
                         });
                         supervisor.set_document(path.clone(), doc.version, doc.text);
                         supervisor.set_document_uri(&path, doc.uri);

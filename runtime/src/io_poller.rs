@@ -1236,13 +1236,23 @@ mod tests {
         flags & libc::FD_CLOEXEC != 0
     }
 
-    fn reaches_eof_now(fd: i32) -> bool {
+    /// Waits briefly for EOF. Other tests spawn processes from parallel
+    /// threads, and a child they fork holds copies of this process's
+    /// descriptors until its `exec` closes them, so EOF can arrive a moment
+    /// after the last close here.
+    fn reaches_eof_within(fd: i32, timeout_ms: i32) -> bool {
         let mut poll = libc::pollfd {
             fd,
             events: libc::POLLIN,
             revents: 0,
         };
-        assert!(unsafe { libc::poll(&mut poll, 1, 0) } >= 0);
+        let ready = loop {
+            let ready = unsafe { libc::poll(&mut poll, 1, timeout_ms) };
+            if ready >= 0 || std::io::Error::last_os_error().raw_os_error() != Some(libc::EINTR) {
+                break ready;
+            }
+        };
+        assert!(ready >= 0);
         if poll.revents == 0 {
             return false;
         }
@@ -1270,7 +1280,9 @@ mod tests {
             libc::close(write);
             libc::close(duplicate);
         }
-        let eof = reaches_eof_now(read);
+        // The child sleeps longer than this wait, so a leaked write end
+        // still keeps the reader from seeing EOF.
+        let eof = reaches_eof_within(read, 2000);
         child.kill().unwrap();
         child.wait().unwrap();
         unsafe { libc::close(read) };

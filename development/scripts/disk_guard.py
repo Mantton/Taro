@@ -7,6 +7,11 @@ Pruning is staged: stale temporary caches always go; past the soft target,
 nested package outputs and superseded Cargo artifacts go next; past the hard
 limit, whole Cargo profiles are removed. Cargo's build lock is held while
 touching `target/`, so a running build is never pruned underneath.
+
+The budget is for development machines, where caches accumulate across
+builds. CI runners start empty and are discarded, so the build scripts skip
+the guard when `CI` is set; set `TARO_DISK_GUARD=1` to run it anyway, or `0`
+to skip it locally. Running this script directly always applies it.
 """
 
 from __future__ import annotations
@@ -249,8 +254,20 @@ def guard(
     return current, log
 
 
+def automatic() -> bool:
+    """Whether the build scripts apply the budget in this environment."""
+    override = os.environ.get("TARO_DISK_GUARD", "").strip().lower()
+    if override in ("1", "true", "yes"):
+        return True
+    if override in ("0", "false", "no"):
+        return False
+    return os.environ.get("CI", "").strip().lower() not in ("1", "true")
+
+
 def enforce(quiet: bool = True) -> None:
     """Entry point for build scripts: prune, and refuse to build over budget."""
+    if not automatic():
+        return
     limit = float(os.environ.get("TARO_DISK_LIMIT_GIB", DEFAULT_LIMIT_GIB)) * GIB
     target = float(os.environ.get("TARO_DISK_TARGET_GIB", DEFAULT_TARGET_GIB)) * GIB
     current, log = guard(limit, target)

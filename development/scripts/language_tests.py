@@ -282,6 +282,8 @@ def run_test(
 
         process_env = os.environ.copy()
         process_env["TARO_HOME"] = str(env.taro_home)
+        # `CI` makes `taro` require a lockfile; most package fixtures have none.
+        process_env.pop("CI", None)
         # `taro run` caches each script's build under the system temp
         # directory and never removes it; keep those caches in the run's own
         # temporary directory so they are deleted with it.

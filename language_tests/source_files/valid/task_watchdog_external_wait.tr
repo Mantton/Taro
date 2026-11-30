@@ -4,6 +4,9 @@
 // EXPECT_STDERR_CONTAINS: no definitive internal cycle
 // EXPECT_STDERR_NOT_CONTAINS: panic:
 
+// The watchdog samples every timeout and reports after one sample without
+// progress, so it fires one to two timeouts into the wait, later on a loaded
+// machine. Wait long enough that a late sample still lands inside it.
 func main() async {
-    await std::task::sleep(std::time::Duration::fromMillis(150_u64))
+    await std::task::sleep(std::time::Duration::fromMillis(1000_u64))
 }
