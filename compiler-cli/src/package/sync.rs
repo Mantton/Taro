@@ -653,6 +653,7 @@ impl<'a> Actor<'a> {
         let root = self
             .root_package
             .ok_or_else(|| "root package was not initialized".to_string())?;
+        let lock_dir = root.path()?;
 
         let mut selections: Vec<_> = self
             .package_dependencies
@@ -664,7 +665,7 @@ impl<'a> Actor<'a> {
 
         let mut node_map = FxHashMap::default();
         for selection in &selections {
-            let node = lockfile::node_from_resolved(selection.as_ref())?;
+            let node = lockfile::node_from_resolved(selection.as_ref(), &lock_dir)?;
             node_map.insert(*selection, node);
         }
 
@@ -702,7 +703,7 @@ impl<'a> Actor<'a> {
                     no_std_prelude: selection.no_std_prelude,
                     source_type: LockSourceType::Path,
                     url: None,
-                    path: Some(abs.display().to_string()),
+                    path: Some(lockfile::lock_relative_path(&lock_dir, abs)),
                     requests: vec!["path".into()],
                     revision: None,
                     tree_hash: None,
@@ -1078,6 +1079,37 @@ mod tests {
         assert_eq!(
             dependencies["dep"],
             dependency.unique_identifier().expect("identifier").as_str()
+        );
+    }
+
+    #[test]
+    fn path_dependency_locks_survive_moving_the_checkout() {
+        let workspace = TempDir::new("moved-path-lock");
+        let before = workspace.join("before");
+        write_manifest(
+            &before.join("dep"),
+            "[package]\nname = \"github.com/example/dep\"\nkind = \"library\"\n",
+        );
+        write_manifest(
+            &before.join("root"),
+            "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"github.com/example/dep\" = { path = \"../dep\" }\n",
+        );
+        if super::sync_dependencies(before.join("root"), SyncOptions::default()).is_err() {
+            panic!("the first sync writes the lock");
+        }
+        let lock = std::fs::read_to_string(before.join("root").join(super::LOCK_FILE)).expect("lock");
+        assert!(lock.contains("path = \"../dep\""), "{lock}");
+
+        // A committed lock must not depend on where the checkout lives.
+        let after = workspace.join("after");
+        std::fs::rename(&before, &after).expect("move checkout");
+        let locked = SyncOptions {
+            locked: true,
+            ..SyncOptions::default()
+        };
+        assert!(
+            super::sync_dependencies(after.join("root"), locked).is_ok(),
+            "the moved lock is still current"
         );
     }
 
