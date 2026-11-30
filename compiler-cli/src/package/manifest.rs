@@ -62,6 +62,9 @@ pub enum ResolvedSource {
         revision: git2::Oid,
         /// The tag the revision was selected through, if any.
         tag: Option<EcoString>,
+        /// Selected through the package index, which vouches for the
+        /// revision and its tree hash.
+        indexed: bool,
         requests: Vec<EcoString>,
     },
 }

@@ -57,8 +57,11 @@ aliases, and root-local paths:
 `version`, `tag`, `branch`, and `commit` are mutually exclusive selectors.
 `commit` takes a full 40-character SHA. `path` cannot be combined with Git
 fields. An otherwise empty detailed Git dependency uses the remote's default
-branch. Semantic-version requests select Git tags such as `1.2.3` or `v1.2.3`;
-both spellings of one version must point at the same commit.
+branch. Semantic-version requests for packages in the package index select
+among their published, non-yanked versions (see below). For other packages
+they select Git tags such as `1.2.3` or `v1.2.3`; both spellings of one version
+must point at the same commit. `tag`, `branch` and `commit` always resolve
+against Git.
 
 A package is fetched from the HTTPS URL its name implies. `git` sets a
 different URL, such as SSH, a mirror or a local path. It only says where to
@@ -82,6 +85,40 @@ regenerated automatically, except under `--locked` or in CI, which ask for
 - A truthy `CI` enables the same drift checks as `--locked`; unset, empty, `0`,
   `false`, and `no` disable this behavior (case-insensitively). `--update-lock`
   explicitly permits refreshing the lockfile even in CI.
+
+### The Package Index
+
+The package index lists published releases of public `github.com` packages:
+for each version, the tag and commit it was published from, a hash of its
+source tree, and its dependencies. It is a Git repository,
+[`github.com/Mantton/taro-index`](https://github.com/Mantton/taro-index), and
+`taro` keeps a copy in the package cache. Set `TARO_INDEX` to use another
+index URL.
+
+- A fresh resolution (no lock entry, or `--update-lock`) refreshes the copy
+  first. Only fast-forwards are accepted, so a rewritten index history is
+  refused; an index that is behind the local copy leaves the copy as it is. If
+  the index cannot be refreshed or read, `github.com` packages fail to resolve
+  instead of falling back to Git. Packages on other hosts never need the
+  index.
+- A semantic-version request for an indexed package selects the highest
+  matching version that is not yanked. Its release tag must still point at the
+  published commit, and the fetched tree hash, manifest version and manifest
+  dependencies must match the index. A `tag`, `branch` or `commit` request for
+  the same package fixes the commit first, and the version is chosen among the
+  releases published from it.
+- A `github.com` package the index does not list resolves through Git, as
+  above.
+- Locked builds never refresh the index or need it; under `--locked` a
+  missing lock entry is an error before anything is fetched. Lock entries
+  record `source_type = "index"` for releases resolved through it. A build
+  warns when its local copy says a locked version was yanked, and still builds
+  it; `--update-lock` moves to a published version.
+
+Publishing is not open yet; until it is, the index is empty and every package
+resolves through Git.
+
+### The Cache
 
 Downloaded repositories and installed package sources live in a per-user
 cache, outside the SDK, so a read-only or system-wide installation works and

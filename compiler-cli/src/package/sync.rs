@@ -1,5 +1,6 @@
 use crate::package::{
     git::{self, RemoteRefs, Route},
+    index,
     lockfile::{self, LoadError, LockFile, LockPackage, LockSourceType},
     manifest::{
         DependencyGraph, Manifest, NormalizedManifest, PackageIdentifier, RefSpec, ResolvedPackage,
@@ -33,6 +34,16 @@ impl SyncOptions {
     pub fn strict_mode(self) -> bool {
         (self.locked || self.strict_env) && !self.update_lock
     }
+}
+
+/// Prints a sync diagnostic; tests read back what was printed.
+fn report(level: &str, message: &str) {
+    eprintln!("{level}: {message}");
+    #[cfg(test)]
+    tests::REPORTED
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .push(format!("{level}: {message}"));
 }
 
 pub fn sync_dependencies(
@@ -98,6 +109,7 @@ pub fn sync_dependencies(
         transports: Default::default(),
         remote_refs: Default::default(),
         verified_installs: Default::default(),
+        index: None,
         installed_tree_hashes: Default::default(),
         warnings: Default::default(),
         cache_lock: None,
@@ -159,6 +171,8 @@ struct Actor<'arena> {
     remote_refs: FxHashMap<PackageIdentifier, RemoteRefs>,
     /// Installed directories already checked against a tree hash.
     verified_installs: FxHashMap<PathBuf, String>,
+    /// The package index, once refreshed by this sync.
+    index: Option<index::Index>,
     installed_tree_hashes: FxHashMap<RPkg<'arena>, String>,
     warnings: FxHashSet<String>,
     cache_lock: Option<std::fs::File>,
@@ -201,6 +215,7 @@ impl<'a> Actor<'a> {
         let root_package = self.load_root_package(root)?;
         self.resolve_package_selections(root_package)?;
         self.install_dependencies()?;
+        self.warn_yanked();
         self.cache_package_resolution_map();
         let graph = self.build_dependency_graph()?;
         let graph = self.validate_graph(graph)?;
@@ -211,7 +226,7 @@ impl<'a> Actor<'a> {
         let mut warnings: Vec<_> = self.warnings.iter().cloned().collect();
         warnings.sort();
         for warning in warnings {
-            eprintln!("warning: {}", warning);
+            report("warning", &warning);
         }
     }
 
@@ -341,7 +356,7 @@ impl<'a> Actor<'a> {
             for (key, requests) in git_groups {
                 let (selection, manifest) =
                     self.resolve_git_group(&key, &requests).map_err(|err| {
-                        eprintln!("error: failed to resolve git dependency: {}", err);
+                        report("error", &format!("failed to resolve git dependency: {}", err));
                         ReportedError
                     })?;
 
@@ -425,7 +440,8 @@ impl<'a> Actor<'a> {
             })
         };
 
-        let (revision, tag, locked_hash) = if let Some(entry) = lock_hit {
+        let mut index_entry = None;
+        let (revision, tag, locked_hash, indexed) = if let Some(entry) = lock_hit {
             let revision_str = entry.revision.as_ref().ok_or_else(|| {
                 format!("lockfile entry for '{}' is missing revision", name)
             })?;
@@ -439,17 +455,112 @@ impl<'a> Actor<'a> {
                 format!("lockfile entry for '{}' is missing tree_hash", name)
             })?;
             self.ensure_locked_install(&name, &url, revision, entry.tag.as_deref(), &tree_hash)?;
-            (revision, entry.tag.map(EcoString::from), Some(tree_hash))
+            let indexed = entry.source_type == LockSourceType::Index;
+            (revision, entry.tag.map(EcoString::from), Some(tree_hash), indexed)
         } else {
+            // Under --locked (or CI) a lock miss fails before anything is
+            // fetched; the drift check would reject the result anyway.
+            if self.options.strict_mode() {
+                return Err(format!(
+                    "the lockfile has no entry for '{}' that matches its requests; run without --locked (or with --update-lock) to refresh it",
+                    name
+                ));
+            }
             self.lock_cache()?;
             let store = git::open_store(&name)?;
-            if !self.remote_refs.contains_key(&key.package) {
-                let refs = git::list_remote(&store, &url)?;
-                self.remote_refs.insert(key.package.clone(), refs);
+            let version_reqs: Vec<_> = requests
+                .iter()
+                .filter_map(|request| match &request.refspec {
+                    RefSpec::Version(req) => Some(req.clone()),
+                    _ => None,
+                })
+                .collect();
+            let published = if version_reqs.is_empty() {
+                None
+            } else {
+                self.index_versions(&key.package)?
+            };
+            if let Some(listing) = published {
+                // Tag, branch and commit requests resolve through Git first;
+                // the version is then the highest release published from
+                // the commit they agree on.
+                let mut fixed: Option<(git2::Oid, String)> = None;
+                for request in requests {
+                    if matches!(request.refspec, RefSpec::Version(_)) {
+                        continue;
+                    }
+                    let refs = self.remote_refs(&key.package, &store, &url)?;
+                    let candidate = select_fixed(refs, &request.refspec).map_err(|err| {
+                        format!(
+                            "failed to resolve selector '{}' for '{}' from '{}': {}",
+                            request.requested, name, url, err
+                        )
+                    })?;
+                    match &fixed {
+                        Some((revision, first)) if *revision != candidate.revision => {
+                            return Err(format!(
+                                "conflicting requests for '{}': '{}' is {}, but '{}' is {}",
+                                name, first, revision, request.requested, candidate.revision
+                            ));
+                        }
+                        Some(_) => {}
+                        None => fixed = Some((candidate.revision, request.requested.to_string())),
+                    }
+                }
+                let entry = index::select(&listing, &version_reqs, fixed.map(|(revision, _)| revision))
+                    .map_err(|e| format!("'{}': {} in the package index", name, e))?
+                    .clone();
+                let revision = entry.revision()?;
+                // The release tag must still point at the indexed commit, even
+                // when the store already has it: this rejects a moved tag, and
+                // a commit served from another repository in the same fork
+                // network. The fetch checks the tag again.
+                match self.remote_refs(&key.package, &store, &url)?.tags.get(&entry.tag) {
+                    Some(tagged) if *tagged == revision => {}
+                    Some(tagged) => {
+                        return Err(format!(
+                            "the tag `{}` of '{}' now points at {}, not {} as published in the package index",
+                            entry.tag, name, tagged, revision
+                        ));
+                    }
+                    None => {
+                        return Err(format!(
+                            "'{}' no longer has the tag `{}` that version {} was published from",
+                            name, entry.tag, entry.version
+                        ));
+                    }
+                }
+                let release_tag = Route::Ref(format!("refs/tags/{}", entry.tag));
+                git::fetch_commit(&store, &url, revision, &[release_tag])?;
+                let tree_hash = tree::hash_commit(&store, revision)?;
+                if tree_hash != entry.tree_hash {
+                    return Err(format!(
+                        "'{}' {} does not match the package index (its tree hash is '{}', the index says '{}')",
+                        name, entry.version, tree_hash, entry.tree_hash
+                    ));
+                }
+                let tag = EcoString::from(entry.tag.as_str());
+                index_entry = Some(entry);
+                (revision, Some(tag), None, true)
+            } else {
+                let left_index = !version_reqs.is_empty()
+                    && index::indexable(&name)
+                    && self.lockfile.as_ref().is_some_and(|lock| {
+                        lock.package.iter().any(|entry| {
+                            entry.source_type == LockSourceType::Index && entry.name == name.as_str()
+                        })
+                    });
+                if left_index {
+                    self.warn_once(format!(
+                        "'{}' is no longer in the package index; it now resolves through Git",
+                        name
+                    ));
+                }
+                let refs = self.remote_refs(&key.package, &store, &url)?;
+                let selection = select_revision(refs, key, &url, requests)?;
+                git::fetch_commit(&store, &url, selection.revision, &selection.routes)?;
+                (selection.revision, selection.tag.map(EcoString::from), None, false)
             }
-            let selection = select_revision(&self.remote_refs[&key.package], key, &url, requests)?;
-            git::fetch_commit(&store, &url, selection.revision, &selection.routes)?;
-            (selection.revision, selection.tag.map(EcoString::from), None)
         };
 
         // A fresh selection is read from Git objects; a locked one from its
@@ -468,6 +579,23 @@ impl<'a> Actor<'a> {
         let manifest = toml::from_str::<Manifest>(&manifest_text).map_err(|e| {
             format!("failed to parse the manifest of '{}' at {}: {}", name, revision, e)
         })?;
+        if let Some(entry) = &index_entry {
+            if manifest.package.version.as_ref() != Some(&entry.version()?) {
+                return Err(format!(
+                    "the manifest of '{}' at {} is not version {}, as the package index says",
+                    name, revision, entry.version
+                ));
+            }
+            let published = index::manifest_dependencies(&manifest).map_err(|e| {
+                format!("'{}' {} is not a valid indexed release: {}", name, entry.version, e)
+            })?;
+            if !index::same_dependencies(&published, &entry.deps) {
+                return Err(format!(
+                    "the dependencies in the manifest of '{}' {} differ from its package index entry",
+                    name, entry.version
+                ));
+            }
+        }
         let manifest = manifest.normalize(&destination, &DiskSources)?;
         if manifest.path != key.package {
             return Err(format!(
@@ -482,6 +610,7 @@ impl<'a> Actor<'a> {
                 url,
                 revision,
                 tag,
+                indexed,
                 requests: request_strings.into_iter().map(EcoString::from).collect(),
             },
             kind: manifest.kind,
@@ -492,6 +621,90 @@ impl<'a> Actor<'a> {
         }
 
         Ok((dependency, manifest))
+    }
+
+    /// The remote's refs, listed once per sync.
+    fn remote_refs(
+        &mut self,
+        package: &PackageIdentifier,
+        store: &git2::Repository,
+        url: &str,
+    ) -> Result<&RemoteRefs, String> {
+        if !self.remote_refs.contains_key(package) {
+            let refs = git::list_remote(store, url)?;
+            self.remote_refs.insert(package.clone(), refs);
+        }
+        Ok(&self.remote_refs[package])
+    }
+
+    /// The versions of `package` the index lists, refreshing the index once
+    /// per sync. `None` means the package is not indexed and resolves through
+    /// Git; that is only concluded after a successful refresh.
+    fn index_versions(
+        &mut self,
+        package: &PackageIdentifier,
+    ) -> Result<Option<index::Listing>, String> {
+        if !index::indexable(&package.0) {
+            return Ok(None);
+        }
+        if self.index.is_none() {
+            self.lock_cache()?;
+            let url = index::url();
+            let refreshed = index::Index::refresh(&url)
+                .map_err(|e| format!("cannot update the package index: {}", e))?;
+            self.index = Some(refreshed);
+        }
+        self.index.as_ref().expect("refreshed above").versions(&package.0)
+    }
+
+    /// Warns about selected versions the index marks as yanked. A locked
+    /// build reads the local index copy as last fetched, if any, and never
+    /// fails or touches the network for this.
+    fn warn_yanked(&mut self) {
+        let indexed = self.package_dependencies.keys().any(|selection| {
+            matches!(selection.source, ResolvedSource::Git { indexed: true, .. })
+        });
+        if !indexed {
+            return;
+        }
+        let local;
+        let index = match &self.index {
+            Some(index) => index,
+            None => {
+                local = index::Index::open_local(&index::url());
+                match &local {
+                    Some(index) => index,
+                    None => return,
+                }
+            }
+        };
+        let mut warnings = Vec::new();
+        for selection in self.package_dependencies.keys() {
+            let ResolvedSource::Git {
+                revision,
+                indexed: true,
+                ..
+            } = &selection.source
+            else {
+                continue;
+            };
+            let Ok(Some(listing)) = index.versions(&selection.package.0) else {
+                continue;
+            };
+            if let Some(entry) = listing
+                .entries
+                .iter()
+                .find(|entry| entry.yanked && entry.revision().ok() == Some(*revision))
+            {
+                warnings.push(format!(
+                    "'{}' {} is yanked; run with --update-lock to move to a published version",
+                    selection.package.0, entry.version
+                ));
+            }
+        }
+        for warning in warnings {
+            self.warn_once(warning);
+        }
     }
 
     /// Whether `destination` holds exactly the sources `tree_hash` describes.
@@ -553,7 +766,7 @@ impl<'a> Actor<'a> {
     /// verified during resolution.
     fn install_dependencies(&mut self) -> CompileResult<()> {
         let report = |error: String| {
-            eprintln!("error: {error}");
+            report("error", &error);
             ReportedError
         };
         let selections: Vec<_> = self.package_dependencies.keys().copied().collect();
@@ -770,6 +983,7 @@ impl<'a> Actor<'a> {
                     url,
                     revision,
                     tag,
+                    indexed,
                     requests,
                 } => {
                     let tree_hash = self
@@ -788,7 +1002,11 @@ impl<'a> Actor<'a> {
                         name: selection.package.0.to_string(),
                         kind: selection.kind,
                         no_std_prelude: selection.no_std_prelude,
-                        source_type: LockSourceType::Git,
+                        source_type: if *indexed {
+                            LockSourceType::Index
+                        } else {
+                            LockSourceType::Git
+                        },
                         url: Some(url.to_string()),
                         path: None,
                         requests: requests.iter().map(ToString::to_string).collect(),
@@ -1090,6 +1308,10 @@ mod tests {
         RefSpec::Version(req.parse().expect("req"))
     }
 
+    /// Diagnostics `report` printed. Read them through [`GitFixture::sync`],
+    /// which holds [`env_lock`].
+    pub(super) static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     fn env_lock() -> MutexGuard<'static, ()> {
         static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         LOCK.get_or_init(|| Mutex::new(()))
@@ -1097,24 +1319,26 @@ mod tests {
             .unwrap_or_else(|poison| poison.into_inner())
     }
 
-    struct CacheHomeGuard {
+    /// Sets an environment variable until dropped. Hold [`env_lock`] too.
+    struct EnvGuard {
+        name: &'static str,
         previous: Option<OsString>,
     }
 
-    impl CacheHomeGuard {
-        fn set(path: &Path) -> Self {
-            let previous = std::env::var_os("TARO_CACHE");
-            unsafe { std::env::set_var("TARO_CACHE", path) };
-            Self { previous }
+    impl EnvGuard {
+        fn set(name: &'static str, value: &Path) -> Self {
+            let previous = std::env::var_os(name);
+            unsafe { std::env::set_var(name, value) };
+            Self { name, previous }
         }
     }
 
-    impl Drop for CacheHomeGuard {
+    impl Drop for EnvGuard {
         fn drop(&mut self) {
             if let Some(previous) = self.previous.take() {
-                unsafe { std::env::set_var("TARO_CACHE", previous) };
+                unsafe { std::env::set_var(self.name, previous) };
             } else {
-                unsafe { std::env::remove_var("TARO_CACHE") };
+                unsafe { std::env::remove_var(self.name) };
             }
         }
     }
@@ -1261,27 +1485,40 @@ mod tests {
         );
     }
 
-    /// A local upstream repository tagged `v1.2.0`, and a root package that
-    /// fetches it through a `git` transport override.
+    /// A local upstream repository tagged `v1.2.0`, a root package that
+    /// fetches it through a `git` transport override, and an empty local
+    /// package index.
     struct GitFixture {
-        _workspace: TempDir,
-        _home_guard: CacheHomeGuard,
+        // Dropped in order: the variables are restored before the lock that
+        // serializes them is released.
+        _guards: Vec<EnvGuard>,
         _env: MutexGuard<'static, ()>,
+        _workspace: TempDir,
+        package: String,
         home: PathBuf,
         root: PathBuf,
         upstream: PathBuf,
+        index: PathBuf,
         revision: Oid,
     }
 
-    const DEP_MANIFEST: &str =
-        "[package]\nname = \"github.com/example/dep\"\nversion = \"1.2.0\"\nkind = \"library\"\n";
+    fn dep_manifest(package: &str, version: &str) -> String {
+        format!("[package]\nname = \"{package}\"\nversion = \"{version}\"\nkind = \"library\"\n")
+    }
+
+    const DEP: &str = "github.com/example/dep";
 
     fn git_fixture(label: &str, dep_manifest: &str) -> GitFixture {
+        git_fixture_for(label, DEP, dep_manifest)
+    }
+
+    fn git_fixture_for(label: &str, package: &str, dep_manifest: &str) -> GitFixture {
         let env = env_lock();
         let workspace = TempDir::new(label);
         let home = workspace.join("home");
         let root = workspace.join("root");
         let upstream = workspace.join("upstream");
+        let index = workspace.join("index");
         std::fs::create_dir_all(&upstream).expect("upstream");
         let repo = Repository::init(&upstream).expect("upstream repo");
         let revision = commit_file(&repo, &upstream, dep_manifest);
@@ -1289,32 +1526,143 @@ mod tests {
         write_manifest(
             &root,
             &format!(
-                "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"github.com/example/dep\" = {{ version = \"^1.2\", git = \"{}\" }}\n",
+                "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"{package}\" = {{ version = \"^1.2\", git = \"{}\" }}\n",
                 upstream.display()
             ),
         );
-        let home_guard = CacheHomeGuard::set(&home);
+        let mut options = git2::RepositoryInitOptions::new();
+        options.initial_head("main");
+        let index_repo = Repository::init_opts(&index, &options).expect("index repo");
+        commit_index(&index_repo, "start the index");
+        let guards = vec![
+            EnvGuard::set("TARO_CACHE", &home),
+            EnvGuard::set("TARO_INDEX", &index),
+        ];
         GitFixture {
-            _workspace: workspace,
-            _home_guard: home_guard,
+            _guards: guards,
             _env: env,
+            _workspace: workspace,
+            package: package.to_string(),
             home,
             root,
             upstream,
+            index,
             revision,
         }
     }
 
+    /// Commits the index repository's whole working tree.
+    fn commit_index(repo: &Repository, message: &str) -> Oid {
+        let mut index = repo.index().expect("index");
+        index
+            .add_all(["*"], git2::IndexAddOption::DEFAULT, None)
+            .expect("add files");
+        index.write().expect("write index");
+        let tree = repo.find_tree(index.write_tree().expect("tree")).expect("tree");
+        let signature = Signature::now("Taro Test", "taro@example.com").expect("signature");
+        let parents: Vec<_> = repo
+            .head()
+            .ok()
+            .map(|head| head.peel_to_commit().expect("parent"))
+            .into_iter()
+            .collect();
+        let parents: Vec<_> = parents.iter().collect();
+        repo.commit(Some("HEAD"), &signature, &signature, message, &tree, &parents)
+            .expect("commit")
+    }
+
     impl GitFixture {
         fn installed_manifest(&self) -> PathBuf {
+            self.installed_manifest_at(self.revision)
+        }
+
+        fn installed_manifest_at(&self, revision: Oid) -> PathBuf {
             self.home
                 .join(PACKAGE_SOURCE)
-                .join(format!("github.com/example/dep-{}", self.revision))
+                .join(format!("{}-{}", self.package, revision))
                 .join("package.toml")
         }
 
+        /// Commits `manifest` upstream and tags it `tag`.
+        fn release(&self, tag_name: &str, manifest: &str) -> Oid {
+            let repo = Repository::open(&self.upstream).expect("upstream");
+            let revision = commit_file(&repo, &self.upstream, manifest);
+            tag(&repo, tag_name, revision);
+            revision
+        }
+
+        /// The index line `describe` produces for an upstream release.
+        fn describe(&self, tag_name: &str) -> crate::package::index::Entry {
+            let repo = Repository::open(&self.upstream).expect("upstream");
+            let mut entry =
+                crate::package::index::describe(&repo, &self.package, tag_name).expect("describe");
+            entry.repo_id = Some(1);
+            entry
+        }
+
+        /// Replaces the package's index file with `entries`.
+        fn publish(&self, entries: &[crate::package::index::Entry]) -> Oid {
+            let lines: String = entries
+                .iter()
+                .map(|entry| serde_json::to_string(entry).expect("json") + "\n")
+                .collect();
+            self.publish_raw(&lines)
+        }
+
+        /// Replaces the package's index file with `text` and returns the
+        /// index commit.
+        fn publish_raw(&self, text: &str) -> Oid {
+            let path = self.index.join(format!("{}.json", self.package));
+            std::fs::create_dir_all(path.parent().unwrap()).expect("index dirs");
+            std::fs::write(&path, text).expect("index file");
+            commit_index(&Repository::open(&self.index).expect("index"), "publish")
+        }
+
+        /// Rewrites the root manifest to request the package with
+        /// `selector` (through the upstream transport), plus `extra` lines.
+        fn require(&self, selector: &str, extra: &str) {
+            write_manifest(
+                &self.root,
+                &format!(
+                    "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"{}\" = {{ {selector}, git = \"{}\" }}\n{extra}",
+                    self.package,
+                    self.upstream.display()
+                ),
+            );
+        }
+
+        fn remove_lock(&self) {
+            std::fs::remove_file(self.root.join("package.lock")).expect("remove lock");
+        }
+
+        fn unreachable_index(&self) -> EnvGuard {
+            EnvGuard::set("TARO_INDEX", &self.root.join("no-such-index"))
+        }
+
+        fn locked_revision(&self) -> Option<String> {
+            self.lock().package[0].revision.clone()
+        }
+
         fn sync(&self, options: SyncOptions) -> bool {
-            super::sync_dependencies(self.root.clone(), options).is_ok()
+            self.sync_reporting(options).0
+        }
+
+        /// Syncs, returning whether it succeeded and what it reported.
+        fn sync_reporting(&self, options: SyncOptions) -> (bool, String) {
+            REPORTED.lock().unwrap().clear();
+            let ok = super::sync_dependencies(self.root.clone(), options).is_ok();
+            let reported = std::mem::take(&mut *REPORTED.lock().unwrap()).join("\n");
+            (ok, reported)
+        }
+
+        /// Syncs, expecting it to fail with a diagnostic containing `needle`.
+        fn sync_fails_with(&self, options: SyncOptions, needle: &str) {
+            let (ok, reported) = self.sync_reporting(options);
+            assert!(!ok, "sync should fail with '{needle}'");
+            assert!(
+                reported.contains(needle),
+                "expected '{needle}' in:\n{reported}"
+            );
         }
 
         fn lock(&self) -> lockfile::LockFile {
@@ -1332,11 +1680,16 @@ mod tests {
 
     #[test]
     fn fresh_syncs_lock_the_selected_tag() {
-        let fixture = git_fixture("fresh-sync", DEP_MANIFEST);
+        let fixture = git_fixture("fresh-sync", &dep_manifest(DEP, "1.2.0"));
         assert!(fixture.sync(SyncOptions::default()));
         let lock = fixture.lock();
         assert_eq!(lock.version, 3);
         let entry = &lock.package[0];
+        assert_eq!(
+            entry.source_type,
+            lockfile::LockSourceType::Git,
+            "unindexed packages resolve through Git"
+        );
         assert_eq!(entry.revision, Some(fixture.revision.to_string()));
         assert_eq!(entry.tag.as_deref(), Some("v1.2.0"));
         assert_eq!(entry.version.as_deref(), Some("1.2.0"));
@@ -1348,7 +1701,7 @@ mod tests {
 
     #[test]
     fn locked_builds_never_touch_the_remote_or_the_store() {
-        let fixture = git_fixture("locked-offline", DEP_MANIFEST);
+        let fixture = git_fixture("locked-offline", &dep_manifest(DEP, "1.2.0"));
         assert!(fixture.sync(SyncOptions::default()));
         std::fs::remove_dir_all(&fixture.upstream).expect("remove upstream");
         std::fs::remove_dir_all(fixture.home.join(PACKAGE_STORE)).expect("remove store");
@@ -1360,14 +1713,14 @@ mod tests {
 
     #[test]
     fn cold_locked_installs_fetch_the_locked_commit_after_its_tag_moves() {
-        let fixture = git_fixture("cold-locked", DEP_MANIFEST);
+        let fixture = git_fixture("cold-locked", &dep_manifest(DEP, "1.2.0"));
         assert!(fixture.sync(SyncOptions::default()));
         let original = std::fs::read_to_string(fixture.installed_manifest()).expect("installed");
 
         // A fresh machine: no store and no installs. Upstream moved the tag.
         std::fs::remove_dir_all(&fixture.home).expect("clear the cache");
         let repo = Repository::open(&fixture.upstream).expect("upstream");
-        let moved = commit_file(&repo, &fixture.upstream, &format!("{DEP_MANIFEST}# moved\n"));
+        let moved = commit_file(&repo, &fixture.upstream, &format!("{}# moved\n", dep_manifest(DEP, "1.2.0")));
         tag(&repo, "v1.2.0", moved);
 
         assert!(fixture.sync(LOCKED));
@@ -1390,7 +1743,7 @@ mod tests {
 
     #[test]
     fn only_the_root_manifest_chooses_where_packages_come_from() {
-        let fixture = git_fixture("transitive-transport", DEP_MANIFEST);
+        let fixture = git_fixture("transitive-transport", &dep_manifest(DEP, "1.2.0"));
         let middle = fixture.root.parent().unwrap().join("middle");
         write_manifest(
             &middle,
@@ -1408,7 +1761,7 @@ mod tests {
 
     #[test]
     fn outdated_lockfiles_are_regenerated_unless_locked() {
-        let fixture = git_fixture("outdated-lock", DEP_MANIFEST);
+        let fixture = git_fixture("outdated-lock", &dep_manifest(DEP, "1.2.0"));
         let lock_path = fixture.root.join("package.lock");
         let v2 = "version = 2\ngenerated_by = \"taro 0.1.0\"\npackage = []\n";
         std::fs::write(&lock_path, v2).expect("v2 lock");
@@ -1419,7 +1772,7 @@ mod tests {
 
     #[test]
     fn syncs_wait_for_the_package_cache_lock() {
-        let fixture = git_fixture("cache-lock", DEP_MANIFEST);
+        let fixture = git_fixture("cache-lock", &dep_manifest(DEP, "1.2.0"));
         std::fs::create_dir_all(&fixture.home).expect("cache home");
 
         // Another process's sync holds the cache.
@@ -1439,7 +1792,7 @@ mod tests {
     #[test]
     fn resyncing_leaves_installed_sources_in_place() {
         use std::os::unix::fs::MetadataExt;
-        let fixture = git_fixture("stable-install", DEP_MANIFEST);
+        let fixture = git_fixture("stable-install", &dep_manifest(DEP, "1.2.0"));
         assert!(fixture.sync(SyncOptions::default()));
 
         // A build is reading the installed sources. Holding the file open
@@ -1457,7 +1810,7 @@ mod tests {
 
     #[test]
     fn damaged_installed_sources_are_replaced_whole() {
-        let fixture = git_fixture("damaged-install", DEP_MANIFEST);
+        let fixture = git_fixture("damaged-install", &dep_manifest(DEP, "1.2.0"));
         assert!(fixture.sync(SyncOptions::default()));
         let installed = fixture.installed_manifest();
         let original = std::fs::read_to_string(&installed).expect("installed");
@@ -1483,5 +1836,424 @@ mod tests {
         };
 
         assert!(!options.strict_mode());
+    }
+
+    // Package index (design section 7).
+
+    #[test]
+    fn version_requests_resolve_only_published_releases() {
+        let fixture = git_fixture("index-published", &dep_manifest(DEP, "1.2.0"));
+        let unpublished = fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        assert!(fixture.sync(SyncOptions::default()));
+        let entry = &fixture.lock().package[0];
+        assert_eq!(entry.source_type, lockfile::LockSourceType::Index);
+        assert_eq!(entry.revision, Some(fixture.revision.to_string()));
+        assert_eq!(entry.tag.as_deref(), Some("v1.2.0"));
+        assert!(!fixture.installed_manifest_at(unpublished).exists());
+        assert!(fixture.sync(LOCKED), "the written lock is current");
+    }
+
+    #[test]
+    fn yanked_releases_are_not_selected_but_locks_on_them_still_build() {
+        let fixture = git_fixture("index-yanked", &dep_manifest(DEP, "1.2.0"));
+        let newer = fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        let old = fixture.describe("v1.2.0");
+        let mut new = fixture.describe("v1.3.0");
+        fixture.publish(&[old.clone(), new.clone()]);
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(fixture.lock().package[0].revision, Some(newer.to_string()));
+
+        new.yanked = true;
+        fixture.publish(&[old, new]);
+        // Locked builds read the local index copy, which has not seen the yank.
+        let (ok, reported) = fixture.sync_reporting(LOCKED);
+        assert!(ok, "{reported}");
+        assert!(!reported.contains("yanked"), "{reported}");
+        // Once any sync refreshes the copy, they warn but still build.
+        crate::package::index::Index::refresh(&crate::package::index::url()).expect("refresh");
+        let (ok, reported) = fixture.sync_reporting(LOCKED);
+        assert!(ok, "a yank never breaks a locked build: {reported}");
+        assert!(reported.contains("1.3.0 is yanked"), "{reported}");
+
+        std::fs::remove_file(fixture.root.join("package.lock")).expect("remove lock");
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(fixture.lock().package[0].revision, Some(fixture.revision.to_string()));
+    }
+
+    #[test]
+    fn indexed_releases_must_match_their_tree_hash() {
+        let fixture = git_fixture("index-tree-hash", &dep_manifest(DEP, "1.2.0"));
+        let mut entry = fixture.describe("v1.2.0");
+        entry.tree_hash = format!("tree1:{}", "0".repeat(64));
+        fixture.publish(&[entry]);
+        fixture.sync_fails_with(SyncOptions::default(), "does not match the package index");
+        assert!(!fixture.installed_manifest().exists());
+    }
+
+    #[test]
+    fn indexed_releases_are_fetched_only_through_their_tag() {
+        let fixture = git_fixture("index-moved-tag", &dep_manifest(DEP, "1.2.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        // The first sync leaves the indexed commit in the store.
+        assert!(fixture.sync(SyncOptions::default()));
+        std::fs::remove_file(fixture.root.join("package.lock")).expect("remove lock");
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        let moved = commit_file(&repo, &fixture.upstream, &format!("{}# moved\n", dep_manifest(DEP, "1.2.0")));
+        tag(&repo, "v1.2.0", moved);
+        fixture.sync_fails_with(SyncOptions::default(), "now points at");
+    }
+
+    #[test]
+    fn indexed_dependencies_must_match_the_manifest() {
+        let fixture = git_fixture("index-deps", &dep_manifest(DEP, "1.2.0"));
+        let mut entry = fixture.describe("v1.2.0");
+        entry.deps.push(crate::package::index::Dependency {
+            name: "github.com/example/extra".into(),
+            req: "^1".into(),
+            alias: "extra".into(),
+        });
+        fixture.publish(&[entry]);
+        fixture.sync_fails_with(SyncOptions::default(), "differ from its package index entry");
+    }
+
+    #[test]
+    fn exact_selectors_must_agree_with_the_indexed_release() {
+        let fixture = git_fixture("index-exact", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        // The root asks for ^1.2 (1.2.0 in the index); a path dependency asks
+        // for the tag v1.3.0.
+        let other = fixture.root.parent().unwrap().join("other");
+        write_manifest(
+            &other,
+            &format!(
+                "[package]\nname = \"github.com/example/other\"\nkind = \"library\"\n\n[require]\n\"{DEP}\" = {{ tag = \"v1.3.0\" }}\n"
+            ),
+        );
+        write_manifest(
+            &fixture.root,
+            &format!(
+                "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"{DEP}\" = {{ version = \"^1.2\", git = \"{}\" }}\n\"github.com/example/other\" = {{ path = \"../other\" }}\n",
+                fixture.upstream.display()
+            ),
+        );
+        fixture.sync_fails_with(SyncOptions::default(), "no published version at");
+    }
+
+    #[test]
+    fn github_packages_need_the_index_to_resolve_versions() {
+        let fixture = git_fixture("index-unreachable", &dep_manifest(DEP, "1.2.0"));
+        let _missing = EnvGuard::set("TARO_INDEX", &fixture.root.join("no-such-index"));
+        fixture.sync_fails_with(SyncOptions::default(), "cannot update the package index");
+    }
+
+    #[test]
+    fn other_hosts_resolve_through_git_without_the_index() {
+        let package = "gitlab.com/example/dep";
+        let fixture = git_fixture_for("index-other-host", package, &dep_manifest(package, "1.2.0"));
+        let _missing = EnvGuard::set("TARO_INDEX", &fixture.root.join("no-such-index"));
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(fixture.lock().package[0].source_type, lockfile::LockSourceType::Git);
+    }
+
+    #[test]
+    fn locked_builds_never_open_the_index() {
+        let fixture = git_fixture("index-locked", &dep_manifest(DEP, "1.2.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        assert!(fixture.sync(SyncOptions::default()));
+        std::fs::remove_dir_all(fixture.home.join("index")).expect("drop the index copy");
+        let _missing = EnvGuard::set("TARO_INDEX", &fixture.root.join("no-such-index"));
+        assert!(fixture.sync(LOCKED));
+        assert!(fixture.sync(SyncOptions::default()), "a current lock resolves nothing");
+    }
+
+    #[test]
+    fn rewritten_index_history_is_refused() {
+        let fixture = git_fixture("index-rewritten", &dep_manifest(DEP, "1.2.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        assert!(fixture.sync(SyncOptions::default()));
+
+        let index = Repository::open(&fixture.index).expect("index");
+        let head = index.head().unwrap().peel_to_commit().unwrap();
+        let signature = Signature::now("Taro Test", "taro@example.com").unwrap();
+        let orphan = index
+            .commit(None, &signature, &signature, "rewrite", &head.tree().unwrap(), &[])
+            .unwrap();
+        index.reference("refs/heads/main", orphan, true, "rewrite").unwrap();
+        std::fs::remove_file(fixture.root.join("package.lock")).expect("remove lock");
+        fixture.sync_fails_with(SyncOptions::default(), "rewrote its history");
+    }
+
+    #[test]
+    fn describe_validates_the_release() {
+        let fixture = git_fixture("describe", &dep_manifest(DEP, "1.2.0"));
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        let entry = crate::package::index::describe(&repo, DEP, "v1.2.0").expect("describe");
+        assert_eq!(entry.version, "1.2.0");
+        assert_eq!(entry.commit, fixture.revision.to_string());
+        assert_eq!(entry.tree_hash, super::tree::hash_commit(&repo, fixture.revision).unwrap());
+        assert!(entry.deps.is_empty() && !entry.yanked && entry.repo_id.is_none());
+
+        let describe = |tag_name: &str| crate::package::index::describe(&repo, DEP, tag_name);
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.2.0"));
+        assert!(describe("v1.3.0").unwrap_err().contains("says it is version 1.2.0"));
+        fixture.release("v1.4.0", "[package]\nname = \"github.com/example/dep\"\nkind = \"library\"\n");
+        assert!(describe("v1.4.0").unwrap_err().contains("has no `version`"));
+        fixture.release("v1.5.0", &dep_manifest("github.com/example/other", "1.5.0"));
+        assert!(describe("v1.5.0").unwrap_err().contains("is the package 'github.com/example/other'"));
+        fixture.release(
+            "v1.6.0",
+            &format!("{}\n[require]\n\"github.com/example/io\" = {{ branch = \"main\" }}\n", dep_manifest(DEP, "1.6.0")),
+        );
+        assert!(describe("v1.6.0").unwrap_err().contains("cannot be published: dependency 'github.com/example/io' is not a plain version requirement"));
+        fixture.release(
+            "v1.7.0",
+            &format!("{}\n[require]\n\"github.com/example/io\" = \"^0.3\"\n", dep_manifest(DEP, "1.7.0")),
+        );
+        let deps = describe("v1.7.0").unwrap().deps;
+        assert_eq!(deps.len(), 1);
+        assert_eq!((deps[0].req.as_str(), deps[0].alias.as_str()), ("^0.3", "io"));
+        assert!(describe("main").unwrap_err().contains("is not a version"));
+        fixture.release(
+            "v1.8.0",
+            &format!(
+                "{}\n[require]\n\"github.com/example/io\" = {{ version = \"^1\", alias = \"x\" }}\n\"github.com/example/fs\" = {{ version = \"^1\", alias = \"x\" }}\n",
+                dep_manifest(DEP, "1.8.0")
+            ),
+        );
+        assert!(describe("v1.8.0").unwrap_err().contains("multiple dependencies with name/alias 'x'"));
+        fixture.release(
+            "v1.9.0",
+            &format!(
+                "{}\n[require]\n\"github.com/example/io\" = {{ version = \"^1\", alias = \"dep\" }}\n",
+                dep_manifest(DEP, "1.9.0")
+            ),
+        );
+        assert!(describe("v1.9.0").unwrap_err().contains("cannot have alias/name matching"));
+        fixture.release("v2.0.0+build", &dep_manifest(DEP, "2.0.0+build"));
+        assert!(describe("v2.0.0+build").unwrap_err().contains("build metadata"));
+    }
+
+    #[test]
+    fn exact_selectors_choose_among_the_releases_they_name() {
+        let fixture = git_fixture("index-exact-agree", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        fixture.publish(&[fixture.describe("v1.2.0"), fixture.describe("v1.3.0")]);
+        let other = fixture.root.parent().unwrap().join("other");
+        write_manifest(
+            &other,
+            &format!(
+                "[package]\nname = \"github.com/example/other\"\nkind = \"library\"\n\n[require]\n\"{DEP}\" = {{ tag = \"v1.2.0\" }}\n"
+            ),
+        );
+        fixture.require(
+            "version = \"^1\"",
+            "\"github.com/example/other\" = { path = \"../other\" }\n",
+        );
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "^1 and v1.2.0 agree on 1.2.0: {reported}");
+        let lock = fixture.lock();
+        let entry = lock.package.iter().find(|entry| entry.name == DEP).expect("dep");
+        assert_eq!(entry.revision, Some(fixture.revision.to_string()));
+        assert_eq!(entry.source_type, lockfile::LockSourceType::Index);
+    }
+
+    #[test]
+    fn empty_index_files_never_fall_back_to_git() {
+        let fixture = git_fixture("index-empty-file", &dep_manifest(DEP, "1.2.0"));
+        fixture.publish_raw("\n");
+        fixture.sync_fails_with(SyncOptions::default(), "no published version satisfies");
+    }
+
+    #[test]
+    fn index_entries_that_are_not_files_are_errors() {
+        let fixture = git_fixture("index-not-a-file", &dep_manifest(DEP, "1.2.0"));
+        let path = fixture.index.join(format!("{DEP}.json"));
+        std::fs::create_dir_all(&path).expect("directory");
+        std::fs::write(path.join("x"), "x").expect("file");
+        commit_index(&Repository::open(&fixture.index).unwrap(), "directory");
+        fixture.sync_fails_with(SyncOptions::default(), "is not a regular file");
+    }
+
+    #[test]
+    fn index_parents_that_are_not_directories_are_errors() {
+        let fixture = git_fixture("index-parent-file", &dep_manifest(DEP, "1.2.0"));
+        std::fs::create_dir_all(fixture.index.join("github.com")).unwrap();
+        std::fs::write(fixture.index.join("github.com/example"), "not a directory").unwrap();
+        commit_index(&Repository::open(&fixture.index).unwrap(), "parent file");
+        fixture.sync_fails_with(SyncOptions::default(), "github.com/example in the package index is not a directory");
+        assert!(!fixture.root.join("package.lock").exists());
+    }
+
+    #[test]
+    fn index_tree_hashes_are_full_digests() {
+        let fixture = git_fixture("index-short-hash", &dep_manifest(DEP, "1.2.0"));
+        let mut entry = fixture.describe("v1.2.0");
+        entry.tree_hash = "tree1:abc".into();
+        fixture.publish(&[entry]);
+        fixture.sync_fails_with(SyncOptions::default(), "has an invalid tree hash");
+    }
+
+    #[test]
+    fn index_versions_must_name_their_tag() {
+        let fixture = git_fixture("index-version-label", &dep_manifest(DEP, "1.2.0"));
+        let mut entry = fixture.describe("v1.2.0");
+        entry.version = "2.0.0".into();
+        fixture.publish(&[entry]);
+        fixture.require("version = \"^2\"", "");
+        fixture.sync_fails_with(SyncOptions::default(), "says the tag `v1.2.0` is version 2.0.0");
+        assert!(!fixture.root.join("package.lock").exists());
+    }
+
+    #[test]
+    fn indexed_manifests_must_be_the_published_version() {
+        let fixture = git_fixture("index-manifest-version", &dep_manifest(DEP, "1.2.0"));
+        // A v1.3.0 tag whose manifest still says 1.2.0, listed as 1.3.0.
+        let mislabeled = fixture.release("v1.3.0", &format!("{}# 1.3\n", dep_manifest(DEP, "1.2.0")));
+        let repo = Repository::open(&fixture.upstream).unwrap();
+        let mut entry = fixture.describe("v1.2.0");
+        entry.version = "1.3.0".into();
+        entry.tag = "v1.3.0".into();
+        entry.commit = mislabeled.to_string();
+        entry.tree_hash = super::tree::hash_commit(&repo, mislabeled).unwrap();
+        fixture.publish(&[entry]);
+        fixture.sync_fails_with(SyncOptions::default(), "is not version 1.3.0");
+    }
+
+    #[test]
+    fn index_files_list_each_version_once_with_a_repo_id() {
+        let fixture = git_fixture("index-duplicates", &dep_manifest(DEP, "1.2.0"));
+        let entry = fixture.describe("v1.2.0");
+        fixture.publish(&[entry.clone(), entry.clone()]);
+        fixture.sync_fails_with(SyncOptions::default(), "lists version 1.2.0 again");
+        let mut anonymous = entry;
+        anonymous.repo_id = None;
+        fixture.publish(&[anonymous]);
+        fixture.sync_fails_with(SyncOptions::default(), "has no repo_id");
+    }
+
+    #[test]
+    fn newer_index_schemas_are_skipped_and_malformed_lines_rejected() {
+        let fixture = git_fixture("index-schema", &dep_manifest(DEP, "1.2.0"));
+        let line = serde_json::to_string(&fixture.describe("v1.2.0")).unwrap();
+        fixture.publish_raw(&format!("{line}\n{{\"schema\":2,\"anything\":[]}}\n"));
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        fixture.remove_lock();
+        fixture.publish_raw(&format!("{line}\n{{\"schema\":1,\"version\":\"1.3.0\"}}\n"));
+        fixture.sync_fails_with(SyncOptions::default(), "is invalid");
+    }
+
+    #[test]
+    fn indexed_packages_never_fall_back_to_unpublished_tags() {
+        let fixture = git_fixture("index-no-match", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        fixture.require("version = \"^1.3\"", "");
+        fixture.sync_fails_with(SyncOptions::default(), "no published version satisfies ^1.3");
+
+        let mut yanked = fixture.describe("v1.2.0");
+        yanked.yanked = true;
+        fixture.publish(&[yanked]);
+        fixture.require("version = \"^1.2\"", "");
+        fixture.sync_fails_with(SyncOptions::default(), "no published version satisfies ^1.2");
+    }
+
+    #[test]
+    fn deleted_release_tags_fail_fresh_resolution() {
+        let fixture = git_fixture("index-deleted-tag", &dep_manifest(DEP, "1.2.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        let repo = Repository::open(&fixture.upstream).unwrap();
+        repo.tag_delete("v1.2.0").expect("delete tag");
+        fixture.sync_fails_with(SyncOptions::default(), "no longer has the tag `v1.2.0`");
+    }
+
+    #[test]
+    fn tag_requests_resolve_through_git_without_the_index() {
+        let fixture = git_fixture("index-tag-only", &dep_manifest(DEP, "1.2.0"));
+        let _missing = fixture.unreachable_index();
+        fixture.require("tag = \"v1.2.0\"", "");
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(fixture.lock().package[0].source_type, lockfile::LockSourceType::Git);
+    }
+
+    #[test]
+    fn locked_lock_misses_fail_before_refreshing_the_index() {
+        let fixture = git_fixture("index-locked-miss", &dep_manifest(DEP, "1.2.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.require("version = \"^1.1\"", "");
+        let _missing = fixture.unreachable_index();
+        let (ok, reported) = fixture.sync_reporting(LOCKED);
+        assert!(!ok);
+        assert!(reported.contains("has no entry for"), "{reported}");
+        assert!(!reported.contains("package index"), "{reported}");
+    }
+
+    #[test]
+    fn failed_index_refreshes_keep_the_accepted_index() {
+        let fixture = git_fixture("index-lost-main", &dep_manifest(DEP, "1.2.0"));
+        let accepted = fixture.publish(&[fixture.describe("v1.2.0")]);
+        assert!(fixture.sync(SyncOptions::default()));
+
+        // The remote stops serving main.
+        let index = Repository::open(&fixture.index).unwrap();
+        index.branch("trunk", &index.find_commit(accepted).unwrap(), false).unwrap();
+        index.set_head("refs/heads/trunk").unwrap();
+        index.find_reference("refs/heads/main").unwrap().delete().unwrap();
+        fixture.remove_lock();
+        fixture.sync_fails_with(SyncOptions::default(), "cannot update the package index");
+
+        let url = crate::package::index::url();
+        let copy = Repository::open_bare(
+            fixture.home.join("index").join(&blake3::hash(url.as_bytes()).to_hex()[..16]),
+        )
+        .unwrap();
+        assert_eq!(copy.refname_to_id("refs/heads/main").unwrap(), accepted);
+    }
+
+    #[test]
+    fn lagging_index_mirrors_keep_the_newer_local_copy() {
+        let fixture = git_fixture("index-lagging", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        let older = fixture.publish(&[fixture.describe("v1.2.0")]);
+        let newer = fixture.publish(&[fixture.describe("v1.2.0"), fixture.describe("v1.3.0")]);
+        assert!(fixture.sync(SyncOptions::default()));
+        let newer_revision = fixture.locked_revision();
+        assert_ne!(newer_revision, Some(fixture.revision.to_string()));
+
+        let index = Repository::open(&fixture.index).unwrap();
+        index.reference("refs/heads/main", older, true, "lag").unwrap();
+        fixture.remove_lock();
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        assert_eq!(fixture.locked_revision(), newer_revision, "1.3.0 is still published");
+        let _ = newer;
+    }
+
+    #[test]
+    fn index_refreshes_report_yanks_in_the_lock() {
+        let fixture = git_fixture("index-refresh-yank", &dep_manifest(DEP, "1.2.0"));
+        let mut entry = fixture.describe("v1.2.0");
+        fixture.publish(&[entry.clone()]);
+        assert!(fixture.sync(SyncOptions::default()));
+        entry.yanked = true;
+        fixture.publish(&[entry]);
+
+        // A new, unindexed github.com dependency makes the next sync refresh
+        // the index; the locked dep is a lock hit.
+        let two = fixture.root.parent().unwrap().join("two");
+        std::fs::create_dir_all(&two).unwrap();
+        let repo = Repository::init(&two).unwrap();
+        let revision = commit_file(&repo, &two, &dep_manifest("github.com/example/two", "1.0.0"));
+        tag(&repo, "v1.0.0", revision);
+        fixture.require(
+            "version = \"^1.2\"",
+            &format!("\"github.com/example/two\" = {{ version = \"^1\", git = \"{}\" }}\n", two.display()),
+        );
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        assert!(reported.contains("1.2.0 is yanked"), "{reported}");
     }
 }

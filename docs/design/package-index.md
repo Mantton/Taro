@@ -4,7 +4,14 @@ This document specifies how Taro packages are named, published, yanked, resolved
 the package index exists. It replaces the clone-every-dependency model described in
 [`docs/packages.md`](../packages.md) for public packages, and keeps direct Git for everything else.
 
-Status: approved design. Phase 1 (section 12) is implemented; phases 2 and 3 are not.
+Status: approved design. Phases 1 and 2 (section 12) are implemented; phase 3 is not. Phase 2 reads an
+indexed release's dependency edges from its fetched manifest, verified against the index line, rather
+than from the index alone (section 7); this selects the same releases without backtracking. It does fetch
+candidates that a later constraint displaces, so if the root asks for `A ^1` and a transitive
+dependency later pins `A` to `1.2.0`, a missing `1.3.0` tag fails resolution even though the final graph
+is available. Taking edges from the index so displaced candidates are never fetched is a follow-up, and
+that case is its regression test. Phase 3's index CI must also reject package files that are not mode
+`100644`, which clients refuse.
 
 ## 1. Goals and Constraints
 
@@ -30,7 +37,7 @@ locked builds, keep working.
 
 ## 3. Index Repository
 
-The index lives in `taro-lang/index`:
+The index lives in [`Mantton/taro-index`](https://github.com/Mantton/taro-index) (`TARO_INDEX` overrides the URL):
 
 - Its default branch is protected: no force pushes or deletion. Only the sync bot and the maintainer
   can write. A CI check rejects any human pull request that changes or removes an existing line.
