@@ -1,3 +1,4 @@
+use super::toolchain;
 use super::utils::{get_package_name, normalize_module_path};
 use crate::compile::{config::PackageKind, source::SourceProvider};
 use ecow::EcoString;
@@ -33,6 +34,10 @@ pub struct Metadata {
     /// package is published.
     #[serde(default)]
     pub version: Option<semver::Version>,
+    /// The Taro version the package was written for. A missing value means
+    /// `toolchain::UNDECLARED`.
+    #[serde(default)]
+    pub taro: Option<semver::Version>,
     #[serde(default)]
     pub kind: PackageKind,
     #[serde(default)]
@@ -210,6 +215,7 @@ impl ManifestDependency {
 pub struct NormalizedManifest {
     pub path: PackageIdentifier,
     pub version: Option<semver::Version>,
+    pub taro: Option<semver::Version>,
     pub dependencies: FxHashMap<EcoString, UnresolvedDependency>,
     pub kind: PackageKind,
     pub no_std_prelude: bool,
@@ -225,19 +231,43 @@ impl Manifest {
         let root_package_name = get_package_name(&name)?;
         let mut errs: Vec<String> = Vec::new();
         let mut out = FxHashMap::default();
+        let mut required = FxHashMap::<PackageIdentifier, &str>::default();
+        if let Some(taro) = &self.package.taro
+            && let Err(e) = toolchain::validate(taro)
+        {
+            errs.push(e);
+        }
 
-        for (key, dep) in self.require.iter().flatten() {
-            let key = match normalize_module_path(key) {
+        for (dep_key, dep) in self.require.iter().flatten() {
+            let key = match normalize_module_path(dep_key) {
                 Ok(k) => PackageIdentifier(EcoString::from(k)),
                 Err(e) => {
-                    errs.push(format!("dependency `{key}`: {e}"));
+                    errs.push(format!("dependency `{dep_key}`: {e}"));
                     continue;
                 }
             };
 
+            if key.0 == crate::constants::STD_PACKAGE_PATH {
+                errs.push(format!(
+                    "dependency `{dep_key}`: the standard library comes with Taro; remove this requirement"
+                ));
+                continue;
+            }
+
             match dep.spec_with_base(&key.0, base_url, sources) {
                 Ok((alias, mut spec)) => {
                     spec.package = key.clone();
+                    if let Some(other) = required.insert(key.clone(), dep_key.as_str()) {
+                        errs.push(format!(
+                            "`{other}` and `{}` both require the package '{}'",
+                            dep_key, key.0
+                        ));
+                        continue;
+                    }
+                    if let Err(e) = check_alias(&alias) {
+                        errs.push(format!("dependency `{}`: {e}", spec.package.0));
+                        continue;
+                    }
                     if out.contains_key(&alias) {
                         return Err(format!("multiple dependencies with name/alias '{}'", alias));
                     } else if alias == root_package_name {
@@ -256,6 +286,7 @@ impl Manifest {
             Ok(NormalizedManifest {
                 path: PackageIdentifier(name.into()),
                 version: self.package.version.clone(),
+                taro: self.package.taro.clone(),
                 dependencies: out,
                 kind: self.package.kind,
                 no_std_prelude: self.package.no_std_prelude,
@@ -264,6 +295,71 @@ impl Manifest {
             Err(errs.join("\n"))
         }
     }
+}
+
+/// What a manifest says about itself, read without the rest of it, which a
+/// newer Taro may have written in a form this one cannot read.
+#[derive(Debug, Default, PartialEq)]
+pub struct Declared {
+    pub name: Option<EcoString>,
+    /// The validated `taro` field; `None` when it is missing.
+    pub taro: Option<semver::Version>,
+}
+
+/// Reads [`Declared`] from manifest text. A `taro` field that is present but
+/// not a valid version is an error, never a missing one.
+pub fn read_declared(text: &str) -> Result<Declared, String> {
+    let table: toml::Table = toml::from_str(text).map_err(|e| e.to_string())?;
+    let Some(package) = table.get("package").and_then(toml::Value::as_table) else {
+        return Ok(Declared::default());
+    };
+    let name = package.get("name").and_then(toml::Value::as_str).map(EcoString::from);
+    let taro = match package.get("taro") {
+        None => None,
+        Some(toml::Value::String(text)) => {
+            let taro = semver::Version::parse(text)
+                .map_err(|e| format!("`taro = \"{text}\"` is not a version: {e}"))?;
+            toolchain::validate(&taro)?;
+            Some(taro)
+        }
+        Some(_) => return Err("`taro` must be a version string such as \"0.1.0\"".into()),
+    };
+    Ok(Declared { name, taro })
+}
+
+/// The alias code uses for `package` when its manifest names none: the last
+/// name segment when that is a valid alias, otherwise that segment with `-`
+/// and `.` replaced by `_` (`taro-is-even` becomes `taro_is_even`), with a
+/// leading `_` when that is still a keyword or starts with a digit (`_func`,
+/// `_2fa`).
+pub fn import_alias(package: &str) -> Result<EcoString, String> {
+    let package = normalize_module_path(package)?;
+    let package = package.as_str();
+    let default = get_package_name(package)?;
+    if check_alias(&default).is_ok() {
+        return Ok(default);
+    }
+    let derived = default.as_str().replace(['-', '.'], "_");
+    [derived.clone(), format!("_{derived}")]
+        .into_iter()
+        .map(EcoString::from)
+        .find(|alias| check_alias(alias).is_ok())
+        .ok_or_else(|| format!("'{package}' needs an explicit alias; `{default}` is not a valid one"))
+}
+
+/// The rules every dependency alias follows: it must be usable as a name in
+/// code, and `std` is the standard library's.
+pub fn check_alias(alias: &str) -> Result<(), String> {
+    if alias == "std" {
+        return Err("the alias `std` is reserved for the standard library".into());
+    }
+    if !crate::parse::lexer::is_plain_identifier(alias) {
+        return Err(format!(
+            "`{alias}` is not a valid alias: aliases are identifiers that are not keywords; \
+             set one with `alias = \"...\"`"
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -350,6 +446,90 @@ mod tests {
         .expect_err("duplicate alias should fail");
 
         assert!(err.contains("multiple dependencies with name/alias 'dep'"));
+    }
+
+    #[test]
+    fn manifests_record_their_taro_version() {
+        let manifest = normalize_manifest(
+            "[package]\nname = \"github.com/acme/root\"\ntaro = \"0.1.0\"\n",
+        )
+        .expect("manifest");
+        assert_eq!(manifest.taro, Some(semver::Version::new(0, 1, 0)));
+        let err = normalize_manifest(
+            "[package]\nname = \"github.com/acme/root\"\ntaro = \"0.1.0-beta\"\n",
+        )
+        .expect_err("prerelease taro versions should fail");
+        assert!(err.contains("release version"), "{err}");
+    }
+
+    #[test]
+    fn aliases_are_identifiers_that_are_not_keywords() {
+        let require = |dep: &str| {
+            normalize_manifest(&format!(
+                "[package]\nname = \"github.com/acme/root\"\n\n[require]\n{dep}\n"
+            ))
+        };
+        // The default alias is the last name segment as written.
+        let err = require("\"github.com/acme/is-even\" = \"^1.0\"").expect_err("hyphenated default");
+        assert!(err.contains("`is-even` is not a valid alias"), "{err}");
+        let err = require("\"github.com/acme/dep\" = { version = \"^1.0\", alias = \"private\" }")
+            .expect_err("keyword alias");
+        assert!(err.contains("`private` is not a valid alias"), "{err}");
+        let err = require("\"github.com/acme/dep\" = { version = \"^1.0\", alias = \"_\" }")
+            .expect_err("underscore alias");
+        assert!(err.contains("not a valid alias"), "{err}");
+        let err = require("\"github.com/acme/std\" = \"^1.0\"").expect_err("std alias");
+        assert!(err.contains("reserved for the standard library"), "{err}");
+        let manifest = require("\"github.com/acme/is-even\" = { version = \"^1.0\", alias = \"is_even\" }")
+            .expect("valid alias");
+        assert!(manifest.dependencies.contains_key("is_even"));
+    }
+
+    #[test]
+    fn the_standard_library_is_never_required() {
+        let err = normalize_manifest(
+            "[package]\nname = \"github.com/acme/root\"\n\n[require]\n\"github.com/taro/std\" = { path = \"/std\", alias = \"stdlib\" }\n",
+        )
+        .expect_err("std comes with Taro");
+        assert!(err.contains("the standard library comes with Taro"), "{err}");
+    }
+
+    #[test]
+    fn import_aliases_are_always_usable() {
+        let alias = |package: &str| super::import_alias(package).unwrap();
+        assert_eq!(alias("github.com/acme/dep"), "dep");
+        assert_eq!(alias("github.com/acme/is-even"), "is_even");
+        assert_eq!(alias("https://github.com/acme/is-even.git"), "is_even");
+        assert_eq!(alias("github.com/acme/func"), "_func");
+        assert_eq!(alias("github.com/acme/2fa"), "_2fa");
+        assert_eq!(alias("github.com/acme/std"), "_std");
+    }
+
+    #[test]
+    fn declared_versions_are_read_without_the_rest_of_the_manifest() {
+        use super::{Declared, read_declared};
+        let newer = "[package]\nname = \"github.com/acme/new\"\ntaro = \"99.0.0\"\nkind = \"plugin\"\n";
+        assert_eq!(
+            read_declared(newer).unwrap(),
+            Declared {
+                name: Some("github.com/acme/new".into()),
+                taro: Some(semver::Version::new(99, 0, 0)),
+            }
+        );
+        assert_eq!(read_declared("[package]\nname = \"x\"\n").unwrap().taro, None);
+        for invalid in ["taro = \"99.0.0-beta\"", "taro = \">=0.3\"", "taro = 1"] {
+            let text = format!("[package]\nname = \"x\"\n{invalid}\n");
+            assert!(read_declared(&text).is_err(), "{invalid}");
+        }
+    }
+
+    #[test]
+    fn a_package_is_required_once_whatever_its_spelling() {
+        let err = normalize_manifest(
+            "[package]\nname = \"github.com/acme/root\"\n\n[require]\n\"github.com/acme/dep\" = { version = \"^1.0\", alias = \"one\" }\n\"https://github.com/acme/dep.git\" = { version = \"^2.0\", alias = \"two\" }\n",
+        )
+        .expect_err("two spellings of one package should fail");
+        assert!(err.contains("both require the package 'github.com/acme/dep'"), "{err}");
     }
 
     #[test]

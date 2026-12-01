@@ -1,6 +1,7 @@
 # Package Versions and Dependency Commands
 
-Status: proposed. Extends `docs/design/package-index.md` (phase 4).
+Status: section 1 (Taro versions), the alias rules and the `generated_by` fix are implemented;
+the rest is proposed. Extends `docs/design/package-index.md` (phase 4).
 
 This adds three things before 0.1.0: packages declare the Taro version they were written for, one
 project can hold several major versions of a package, and `taro add`, `taro remove` and `taro update`
@@ -54,7 +55,9 @@ the earliest release in its minor version that the running Taro still builds.
   first-release reader understands the field; the bot and index check are deployed before the first
   line that has it.
 - The bot copies the field from the release's manifest. Clients require the fetched manifest's
-  `taro` to equal the line's exactly, including absence, as they do for `version` and `deps`.
+  `taro` to mean the same version as the line's, absence counting as `0.1.0` on either side, so
+  lines a bot from before the field wrote for `0.1.0` releases still resolve. See Rollout for when
+  the bot is updated.
 - A future change to the field's grammar is a schema bump: readers reject a whole package file
   when one line's value is invalid, but skip lines with a newer schema.
 
@@ -242,5 +245,12 @@ with a newer lock, which the next build treats as drift; the command reports it.
    unindexed packages, path overrides, messages.
 3. The dependency commands.
 
-Each is a separate pull request with focused tests; the first two land before 0.1.0. The index
-repository's bot is bumped after the first lands and before any package publishes a `taro` field.
+Each is a separate pull request with focused tests; the first two land before 0.1.0.
+
+### Rollout
+
+Both index workflows (`sync.yml` and `check.yml`) move to the first pull request's merge commit
+together and as soon as it lands. Until then the bot records no `taro`, and its checker rejects
+lines that have one. Index lines never change once written, so a release declaring a version other
+than `0.1.0` that the old bot indexes stays wrong for good. Lines it writes for `0.1.0` releases stay
+valid.

@@ -7,13 +7,18 @@ use compiler::{
     compile::source::DiskSources,
     constants::MANIFEST_FILE,
     error::{CompileResult, ReportedError},
-    package::{manifest::Manifest, utils::normalize_module_path},
+    package::{
+        manifest::Manifest,
+        toolchain,
+        utils::{cache_home, normalize_module_path},
+    },
 };
 use git2::{Oid, Repository};
 use std::path::Path;
 use taro_package::{
     git,
-    sync::{check_name, dependency_published},
+    sync::{check_name, dependency_published, missing_taro},
+    tree,
 };
 
 pub fn run(arguments: PublishArgs) -> CompileResult<()> {
@@ -28,7 +33,14 @@ pub fn run(arguments: PublishArgs) -> CompileResult<()> {
         None
     } else {
         let url = format!("https://{name}.git");
-        Some(check_release(&root, &name, &url, published_in_index).map_err(fail)?)
+        // One index snapshot for both checks, so they agree.
+        let index = refreshed_index().map_err(fail)?;
+        let release = check_release(&root, &name, &url, |deps, taro| {
+            published_in(&index, deps, taro)
+        })
+        .map_err(fail)?;
+        resolve_release(&root, &release, index).map_err(fail)?;
+        Some(release)
     };
     let index_repo = index_repository(&index::url()).map_err(fail)?;
 
@@ -92,19 +104,69 @@ pub struct Release {
     pub tree_hash: String,
 }
 
-/// Checks `deps` against a freshly refreshed copy of the package index, as
-/// the sync bot will.
-fn published_in_index(deps: &[index::Dependency]) -> Result<(), String> {
-    if deps.is_empty() {
-        return Ok(());
-    }
+/// The package index, freshly refreshed.
+fn refreshed_index() -> Result<index::Index, String> {
     // Refreshing the shared index copy needs the cache lock, as resolution does.
     let _lock = crate::package::sync::lock_package_cache()?;
-    let index = index::Index::refresh(&index::url())?;
+    index::Index::refresh(&index::url())
+}
+
+/// Removes a directory when dropped.
+struct Scratch(std::path::PathBuf);
+
+impl Drop for Scratch {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Resolves the release as a fresh consumer on this Taro would: from the
+/// tagged commit's manifest against `index`, without this checkout's
+/// lockfile or local changes. `describe` has already checked the tree and
+/// that every dependency is a plain version requirement, so only the
+/// manifest is needed.
+pub(crate) fn resolve_release(
+    root: &Path,
+    release: &Release,
+    index: index::Index,
+) -> Result<(), String> {
+    let repo = Repository::discover(root)
+        .map_err(|e| format!("'{}' is not in a Git repository: {e}", root.display()))?;
+    let manifest = tree::read_text(&repo, release.commit, MANIFEST_FILE)?
+        .ok_or_else(|| format!("`{}` has no {MANIFEST_FILE}", release.tag))?;
+    let scratch = Scratch(
+        cache_home()?
+            .join("publish")
+            .join(format!("{}-{}", release.commit, std::process::id())),
+    );
+    if scratch.0.exists() {
+        std::fs::remove_dir_all(&scratch.0)
+            .map_err(|e| format!("cannot remove '{}': {e}", scratch.0.display()))?;
+    }
+    std::fs::create_dir_all(&scratch.0)
+        .map_err(|e| format!("cannot create '{}': {e}", scratch.0.display()))?;
+    std::fs::write(scratch.0.join(MANIFEST_FILE), manifest)
+        .map_err(|e| format!("cannot write '{}': {e}", scratch.0.display()))?;
+    crate::package::sync::resolve_fresh(scratch.0.clone(), index)
+        .map(|_| ())
+        .map_err(|_| {
+            format!(
+                "`{}` does not resolve for a fresh consumer on this Taro; fix the error above before publishing",
+                release.tag
+            )
+        })
+}
+
+/// Checks `deps` against `index`, as the sync bot will.
+fn published_in(
+    index: &index::Index,
+    deps: &[index::Dependency],
+    taro: &semver::Version,
+) -> Result<(), String> {
     for dep in deps {
         check_name(&dep.name).map_err(|e| format!("its dependency {e}"))?;
         match index.versions(&dep.name)? {
-            Some(listing) => dependency_published(&listing, dep)?,
+            Some(listing) => dependency_published(&listing, dep, taro)?,
             None => {
                 return Err(format!(
                     "its dependency '{}' is not in the index; publish it first",
@@ -123,7 +185,7 @@ pub fn check_release(
     root: &Path,
     name: &str,
     remote: &str,
-    deps_published: impl Fn(&[index::Dependency]) -> Result<(), String>,
+    deps_published: impl Fn(&[index::Dependency], &semver::Version) -> Result<(), String>,
 ) -> Result<Release, String> {
     let manifest = Manifest::parse(&root.join(MANIFEST_FILE), &DiskSources)?;
     let version = manifest.package.version.clone().ok_or_else(|| {
@@ -163,7 +225,16 @@ pub fn check_release(
     }
     let entry = index::describe(&repo, name, &tag)?;
     let commit = entry.revision()?;
-    deps_published(&entry.deps)?;
+    let taro = entry
+        .taro()?
+        .ok_or_else(|| {
+            format!(
+                "`{tag}` cannot be published: {}",
+                missing_taro(Some(&toolchain::for_new_package()))
+            )
+        })?;
+    toolchain::check(name, Some(&taro))?;
+    deps_published(&entry.deps, &taro)?;
     let refs = git::list_remote(&repo, remote)?;
     for other in &spellings {
         if let Some(pushed) = refs.tags.get(other)
@@ -283,12 +354,11 @@ mod tests {
             .unwrap();
     }
 
-    fn no_deps(_: &[crate::package::index::Dependency]) -> Result<(), String> {
+    fn no_deps(_: &[crate::package::index::Dependency], _: &semver::Version) -> Result<(), String> {
         Ok(())
     }
 
-    const MANIFEST: &str =
-        "[package]\nname = \"github.com/example/dep\"\nversion = \"1.2.0\"\nkind = \"library\"\n";
+    const MANIFEST: &str = "[package]\nname = \"github.com/example/dep\"\nversion = \"1.2.0\"\ntaro = \"0.1.0\"\nkind = \"library\"\n";
 
     #[test]
     fn releases_must_be_tagged_and_pushed() {
@@ -347,8 +417,9 @@ mod tests {
         );
         tag(&repo, "v1.2.0", first);
         push(&repo, &remote, "refs/tags/v1.2.0");
-        let error = check_release(&local, NAME, &remote, |deps| {
+        let error = check_release(&local, NAME, &remote, |deps, taro| {
             assert_eq!(deps[0].name, "github.com/example/io");
+            assert_eq!(*taro, semver::Version::new(0, 1, 0));
             Err("its dependency 'github.com/example/io' is not in the index".into())
         })
         .unwrap_err();
@@ -377,6 +448,22 @@ mod tests {
         commit(&repo, &local, no_version);
         let error = check_release(&local, NAME, &remote, no_deps).unwrap_err();
         assert!(error.contains("has no `version`"), "{error}");
+    }
+
+    #[test]
+    fn releases_declare_a_taro_version_this_taro_builds() {
+        let (_workspace, local, repo, remote) = setup("publish-taro");
+        let first = commit(&repo, &local, &MANIFEST.replace("taro = \"0.1.0\"\n", ""));
+        tag(&repo, "v1.2.0", first);
+        push(&repo, &remote, "refs/tags/v1.2.0");
+        let error = check_release(&local, NAME, &remote, no_deps).unwrap_err();
+        assert!(error.contains("has no `taro` field"), "{error}");
+
+        let second = commit(&repo, &local, &MANIFEST.replace("0.1.0", "99.0.0"));
+        tag(&repo, "v1.2.0", second);
+        push(&repo, &remote, "+refs/tags/v1.2.0");
+        let error = check_release(&local, NAME, &remote, no_deps).unwrap_err();
+        assert!(error.contains("newer than this Taro"), "{error}");
     }
 
     #[test]

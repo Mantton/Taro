@@ -28,14 +28,16 @@ Package kinds are:
 `[package].name` must use exactly `<host>/<author>/<project>`, in lowercase: a
 package's name is where it lives, and hosts such as GitHub ignore case, so
 `github.com/Acme/App` would otherwise be a second name for the same package.
-`version` is the release the source is, matching its tag. `kind` defaults
-to `executable`. `no_std_prelude = true` disables the automatic `std::prelude`
+`version` is the release the source is, matching its tag. `taro` is the Taro
+version the package is written for (see below). `kind` defaults to
+`executable`. `no_std_prelude = true` disables the automatic `std::prelude`
 scope for bootstrap packages such as std.
 
 ```toml
 [package]
 name = "github.com/acme/app"
 version = "0.1.0"
+taro = "0.1.0"
 kind = "executable"
 
 [require]
@@ -63,9 +65,31 @@ they select Git tags such as `1.2.3` or `v1.2.3`; both spellings of one version
 must point at the same commit. `tag`, `branch` and `commit` always resolve
 against Git.
 
+Code refers to a dependency by its alias: `alias`, or else the last segment of
+its name. An alias must be an identifier that is not a keyword, and `std` is
+reserved for the standard library, so a name such as `github.com/acme/is-even`
+needs an explicit alias (`alias = "is_even"`). A package can be required only
+once per manifest, however its name is spelled. The standard library comes
+with Taro and is never required. Doctests import the library they document
+under a derived alias: `-` and `.` become `_`, with a leading `_` when the
+result is a keyword or starts with a digit (`is_even`, `_func`).
+
 A package is fetched from the HTTPS URL its name implies. `git` sets a
 different URL, such as SSH, a mirror or a local path. It only says where to
 fetch from, never which commit to use, and only the root manifest may set it.
+
+### Taro Versions
+
+`taro` is a plain release version such as `0.1.0`; a package without it is
+treated as written for Taro 0.1.0. Each Taro builds packages written for its
+own version or older, back to the oldest version it still supports, which
+moves forward only when a release breaks existing packages. `taro new` writes
+the current minor release (`0.1.0` on any 0.1.x).
+
+Building a package (the root or a dependency) that this Taro cannot build is
+an error naming both versions. Resolution skips published releases this Taro
+cannot build, with a note naming the newest one skipped; a locked one is
+resolved again, or is an error under `--locked`.
 
 ## Resolution and Locking
 
@@ -109,6 +133,9 @@ index URL.
   releases published from it.
 - A `github.com` package the index does not list resolves through Git, as
   above.
+- The `taro` version in a release's manifest must match the index too (a
+  missing one is 0.1.0 on either side), and
+  releases this Taro cannot build are skipped.
 - Locked builds never refresh the index or need it; under `--locked` a
   missing lock entry is an error before anything is fetched. Lock entries
   record `source_type = "index"` for releases resolved through it. A build
@@ -125,15 +152,19 @@ package must be at the repository root, and its name must be the repository's
    version: `git tag v1.2.0` (or `1.2.0`).
 2. Push the tag: `git push origin v1.2.0`.
 3. Run `taro publish` in the package root. It checks the release the way the
-   index will, then opens a sync issue on the index repository with the GitHub
-   CLI (`gh`), or prints a link that opens one.
+   index will and resolves the tagged release from scratch, as a new user of
+   it would, then opens a sync issue on the index repository with the GitHub
+   CLI (`gh`), or prints a link that opens one. The release must declare
+   `taro`, and this Taro must be able to build it.
 
 The index's sync bot reads the repository's tags, validates each new release
 and appends it, then closes the issue with the result. It checks that:
 
-- the manifest's `name` and `version` match the package and its tag;
-- every dependency is a plain version requirement on an indexed package with
-  a published version that satisfies it;
+- the manifest's `name` and `version` match the package and its tag, and it
+  declares `taro`;
+- every dependency is a plain version requirement, with a valid alias, on an
+  indexed package with a published version that satisfies it and is written
+  for the release's Taro version or older;
 - the tree has no symlinks, submodules, `.git` paths or case collisions.
 
 Pushing a tag is the only authority needed. The index records the

@@ -1,6 +1,6 @@
 [package]
 name = "taro-package"
-version = "0.1.0"
+version.workspace = true
 edition = "2024"
 publish = false
 description = "Taro package sources and the package index, without the code generator."

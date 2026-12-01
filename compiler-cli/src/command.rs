@@ -13,7 +13,7 @@ mod fix;
 mod fmt;
 mod incremental;
 mod new;
-mod publish;
+pub(crate) mod publish;
 mod run;
 mod runtime_artifact;
 mod std_attached;

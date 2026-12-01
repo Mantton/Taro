@@ -2,6 +2,11 @@
 resolver = "2"
 members = ["compiler", "compiler-cli", "taro-bin", "runtime", "taro-package"]
 
+# The Taro release version. `taro --version` prints it, and the compiler uses
+# it to decide which packages it builds, so every crate shares it.
+[workspace.package]
+version = "0.1.0"
+
 # Full debuginfo made target/debug grow past 12 GiB (each compiler test binary
 # links LLVM). Line tables keep file:line backtraces for workspace crates;
 # set `debug = true` locally when stepping through locals in a debugger.

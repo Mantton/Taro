@@ -1436,6 +1436,23 @@ impl Lexer {
     }
 }
 
+/// Whether `word` is a keyword, including reserved ones.
+pub fn is_keyword(word: &str) -> bool {
+    str_to_keyword(word).is_some()
+}
+
+/// Whether `word` lexes as a single plain identifier: an ASCII letter or `_`
+/// followed by letters, digits and `_`, and not a keyword or a lone `_`.
+pub fn is_plain_identifier(word: &str) -> bool {
+    let mut chars = word.chars();
+    chars
+        .next()
+        .is_some_and(|c| c.is_ascii_alphabetic() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && word != "_"
+        && !is_keyword(word)
+}
+
 fn str_to_keyword(word: &str) -> Option<Token> {
     let token = match word {
         "any" => Token::Any,
