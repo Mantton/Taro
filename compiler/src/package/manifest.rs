@@ -174,6 +174,9 @@ impl ManifestDependency {
                     if transport.as_ref().is_some_and(|url| url.is_empty()) {
                         return Err(format!("`git` is empty for `{package}`"));
                     }
+                    if let Some(url) = &transport {
+                        check_transport(url).map_err(|e| format!("`git` for `{package}` {e}"))?;
+                    }
                     let refspec = if let Some(c) = commit.clone() {
                         let c = c.trim().to_ascii_lowercase();
                         if c.len() != 40 || !c.chars().all(|c| c.is_ascii_hexdigit()) {
@@ -295,6 +298,29 @@ impl Manifest {
             Err(errs.join("\n"))
         }
     }
+}
+
+/// A `git` URL may name a user but never carries a secret: a password,
+/// token or query would be printed in messages and stored in the lockfile.
+fn check_transport(url: &str) -> Result<(), String> {
+    // Local paths and `user@host:path` are not URLs: `?` and `#` are ordinary
+    // characters there.
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return Ok(());
+    };
+    if scheme.eq_ignore_ascii_case("file") {
+        return Ok(());
+    }
+    if rest.contains(['?', '#']) {
+        return Err("cannot have a query or fragment".into());
+    }
+    let authority = rest.split('/').next().unwrap_or(rest);
+    if authority.rsplit_once('@').is_some_and(|(user, _)| user.contains(':')) {
+        return Err(
+            "cannot contain a password or token; configure a Git credential helper instead".into(),
+        );
+    }
+    Ok(())
 }
 
 /// What a manifest says about itself, read without the rest of it, which a
@@ -483,6 +509,23 @@ mod tests {
         let manifest = require("\"github.com/acme/is-even\" = { version = \"^1.0\", alias = \"is_even\" }")
             .expect("valid alias");
         assert!(manifest.dependencies.contains_key("is_even"));
+    }
+
+    #[test]
+    fn git_urls_never_carry_secrets() {
+        let require = |git: &str| {
+            normalize_manifest(&format!(
+                "[package]\nname = \"github.com/acme/root\"\n\n[require]\n\"github.com/acme/dep\" = {{ version = \"^1.0\", git = \"{git}\" }}\n"
+            ))
+        };
+        let err = require("https://alice:TOKEN@github.com/acme/dep.git").expect_err("password");
+        assert!(err.contains("password or token"), "{err}");
+        let err = require("https://github.com/acme/dep.git?token=TOKEN").expect_err("query");
+        assert!(err.contains("query"), "{err}");
+        require("https://alice@github.com/acme/dep.git").expect("a user name");
+        require("git@github.com:acme/dep.git").expect("SSH");
+        require("/work/team#2/dep?.git").expect("a local path");
+        require("file:///work/team#2/dep.git").expect("a file URL");
     }
 
     #[test]

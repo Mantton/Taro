@@ -10,6 +10,7 @@ description = "Taro package sources and the package index, without the code gene
 [dependencies]
 compiler = { path = "../compiler", default-features = false }
 git2 = { version = "0.21.0", features = ["https", "ssh"] }
+libc = "0.2"
 unicode-normalization = "0.1.24"
 semver = { version = "1.0.26", features = ["serde"] }
 serde = { version = "1.0.219", features = ["derive"] }

@@ -263,15 +263,22 @@ pub fn check_release(
 
 /// `owner/repo` of the GitHub repository holding the index at `url`.
 fn index_repository(url: &str) -> Result<String, String> {
+    let name = |part: &str| {
+        !part.is_empty()
+            && part != "."
+            && part != ".."
+            && part.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    };
     let path = url
         .strip_prefix("https://github.com/")
         .map(|path| path.trim_end_matches('/'))
         .map(|path| path.strip_suffix(".git").unwrap_or(path))
-        .filter(|path| path.split('/').count() == 2 && !path.contains(".."));
+        .filter(|path| path.split_once('/').is_some_and(|(owner, repo)| name(owner) && name(repo)));
     path.map(str::to_string).ok_or_else(|| {
         format!(
-            "publishing needs a package index on GitHub, but {} is '{url}'",
-            index::URL_VARIABLE
+            "publishing needs a package index on GitHub, but {} is '{}'",
+            index::URL_VARIABLE,
+            git::redact(url)
         )
     })
 }
@@ -490,6 +497,10 @@ mod tests {
         assert_eq!(index_repository("https://github.com/a/b").unwrap(), "a/b");
         assert!(index_repository("/srv/index").is_err());
         assert!(index_repository("https://example.com/a/b.git").is_err());
+        assert!(index_repository("https://github.com/a/b?token=SECRET").is_err());
+        assert!(index_repository("https://github.com/a/b/c").is_err());
+        let err = index_repository("https://alice:SECRET@example.com/a/b.git?t=SECRET").unwrap_err();
+        assert!(!err.contains("SECRET"), "{err}");
         assert_eq!(
             new_issue_url("a/b", "sync: github.com/x/y", "line one\nline `two`"),
             "https://github.com/a/b/issues/new?title=sync%3A%20github.com%2Fx%2Fy&body=line%20one%0Aline%20%60two%60"

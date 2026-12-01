@@ -249,10 +249,10 @@ impl Index {
             Err(e) => return Err(format!("cannot read the index copy: {e}")),
         }
         git::fetch(&repo, url, &format!("+{BRANCH}:{FETCHED}"), false)
-            .map_err(|e| format!("cannot fetch '{url}': {}", e.message()))?;
+            .map_err(|e| format!("cannot fetch '{}': {}", git::redact(url), e.message()))?;
         let fetched = repo
             .refname_to_id(FETCHED)
-            .map_err(|_| format!("'{url}' has no main branch"))?;
+            .map_err(|_| format!("'{}' has no main branch", git::redact(url)))?;
         let current = match repo.refname_to_id(BRANCH) {
             Ok(current) => Some(current),
             Err(e) if e.code() == ErrorCode::NotFound => None,
@@ -269,9 +269,10 @@ impl Index {
             Some(current) if descends(current, fetched)? => current,
             Some(current) => {
                 return Err(format!(
-                    "'{url}' rewrote its history (main moved from {current} to {fetched}, which \
+                    "'{}' rewrote its history (main moved from {current} to {fetched}, which \
                      does not descend from it); refusing to use it. If the index really was \
                      reset, delete '{}' and retry",
+                    git::redact(url),
                     path.display()
                 ));
             }
