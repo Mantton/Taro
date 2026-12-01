@@ -158,6 +158,18 @@ impl<'arena> GlobalContext<'arena> {
             .insert(self.package_index(), ident);
     }
 
+    /// The name of `pkg`, and its name and version, when the build holds
+    /// several copies of it.
+    pub fn package_label(self, pkg: PackageIndex) -> Option<(EcoString, EcoString)> {
+        let ident = self.package_ident(pkg)?;
+        self.context
+            .store
+            .package_labels
+            .borrow()
+            .get(&ident)
+            .cloned()
+    }
+
     pub fn package_ident(self, pkg: PackageIndex) -> Option<EcoString> {
         self.context
             .store
@@ -2104,6 +2116,9 @@ pub struct CompilerStore<'arena> {
     /// Content identities of packages hydrated by the body-analysis API.
     pub(super) frozen_dependency_keys: RefCell<FxHashMap<PackageIndex, blake3::Hash>>,
     pub package_idents: RefCell<FxHashMap<PackageIndex, EcoString>>,
+    /// How messages name a package, by identifier, when the build holds
+    /// several copies of it: its name, and its name and version.
+    pub package_labels: RefCell<FxHashMap<EcoString, (EcoString, EcoString)>>,
     pub type_databases: RefCell<FxHashMap<PackageIndex, TypeDatabase<'arena>>>,
     /// Canonical MIR after local passes and before interprocedural transforms.
     pub inline_mir_packages: RefCell<FxHashMap<PackageIndex, &'arena mir::MirPackage<'arena>>>,
@@ -2254,6 +2269,7 @@ impl<'arena> CompilerStore<'arena> {
             package_mapping: Default::default(),
             frozen_dependency_keys: Default::default(),
             package_idents: Default::default(),
+            package_labels: Default::default(),
             allocation_report: Default::default(),
             embedded_inputs: Default::default(),
             resolution_outputs: Default::default(),

@@ -255,6 +255,7 @@ fn run_package(arguments: CommonCompileArgs, vet: bool) -> Result<Rc<DiagCtx>, R
     }
 
     let total = graph.ordered_packages().len();
+    *icx.store.package_labels.borrow_mut() = graph.package_labels();
     for (index, (package_node, package)) in graph.ordered_packages().enumerate() {
         let is_root = index + 1 == total;
         if !is_root && !matches!(package.kind, PackageKind::Library | PackageKind::Both) {
@@ -403,13 +404,13 @@ fn run_package(arguments: CommonCompileArgs, vet: bool) -> Result<Rc<DiagCtx>, R
                             package.package.0, reason
                         );
                     } else {
-                        eprintln!("Checking – {}", package.package.0);
+                        eprintln!("Checking – {}", graph.display_name(package));
                     }
                     false
                 }
             }
         } else {
-            eprintln!("Checking – {}", package.package.0);
+            eprintln!("Checking – {}", graph.display_name(package));
             false
         };
 

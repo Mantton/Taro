@@ -2,14 +2,31 @@ use crate::compile::config::PackageKind;
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeMap, path::Path};
 
-pub const LOCKFILE_VERSION: u32 = 3;
+pub const LOCKFILE_VERSION: u32 = 4;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LockFile {
     pub version: u32,
     pub generated_by: String,
+    /// The root package's edges.
+    #[serde(default)]
+    pub root: LockRoot,
     #[serde(default)]
     pub package: Vec<LockPackage>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct LockRoot {
+    #[serde(default)]
+    pub deps: BTreeMap<String, LockEdge>,
+}
+
+/// A dependency of one package: the node its alias resolved to, and the
+/// normalized request that chose it, so editing a request is drift.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+pub struct LockEdge {
+    pub node: String,
+    pub request: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -29,13 +46,13 @@ pub struct LockPackage {
     /// The exact tag the revision was selected through, such as `v1.2.0`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tag: Option<String>,
-    /// The version that tag names.
+    /// The selected manifest's `version`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub version: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tree_hash: Option<String>,
     #[serde(default)]
-    pub deps: BTreeMap<String, String>,
+    pub deps: BTreeMap<String, LockEdge>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -52,6 +69,7 @@ impl LockFile {
         Self {
             version: LOCKFILE_VERSION,
             generated_by: format!("taro {}", env!("CARGO_PKG_VERSION")),
+            root: LockRoot::default(),
             package: Vec::new(),
         }
     }
@@ -63,22 +81,6 @@ impl LockFile {
             package.requests.dedup();
         }
         self
-    }
-
-    pub fn find_git_requests(
-        &self,
-        name: &str,
-        canonical_url: &str,
-        requests: &[String],
-    ) -> Option<&LockPackage> {
-        self.package.iter().find(|entry| {
-            matches!(entry.source_type, LockSourceType::Git | LockSourceType::Index)
-                && entry.name == name
-                && entry.url.as_deref() == Some(canonical_url)
-                && requests
-                    .iter()
-                    .all(|request| entry.requests.iter().any(|locked| locked == request))
-        })
     }
 }
 
@@ -215,7 +217,9 @@ fn short_hash(value: &blake3::Hash) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{LockFile, LockPackage, LockSourceType, equivalent, lock_relative_path, write};
+    use super::{
+        LockEdge, LockFile, LockPackage, LockSourceType, equivalent, lock_relative_path, write,
+    };
     use crate::compile::config::PackageKind;
     use crate::test_support::TempDir;
     use std::{collections::BTreeMap, path::Path};
@@ -260,8 +264,17 @@ mod tests {
             tag: None,
             version: None,
             tree_hash: None,
-            deps: [("b".to_string(), "b".to_string())].into_iter().collect(),
+            deps: [("b".to_string(), LockEdge { node: "b".into(), request: "version:^1.0".into() })]
+                .into_iter()
+                .collect(),
         });
+        file.root.deps.insert(
+            "a".into(),
+            LockEdge {
+                node: "a".into(),
+                request: "path".into(),
+            },
+        );
 
         let root = TempDir::new("lockfile");
         let path = root.join("package.lock");

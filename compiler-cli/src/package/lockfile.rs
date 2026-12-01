@@ -1,6 +1,6 @@
 pub use compiler::package::lockfile::{
-    LoadError, LockFile, LockPackage, LockSourceType, equivalent, load, lock_relative_path,
-    node_from_git, node_from_path, write,
+    LoadError, LockEdge, LockFile, LockPackage, LockSourceType, equivalent, load,
+    lock_relative_path, node_from_git, node_from_path, write,
 };
 
 use crate::package::manifest::{ResolvedPackage, ResolvedSource};

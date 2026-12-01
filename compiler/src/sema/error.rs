@@ -1,7 +1,7 @@
 use crate::{
     compile::context::Gcx,
     hir::{BinaryOperator, UnaryOperator},
-    sema::models::{GenericArgument, InterfaceReference, Ty},
+    sema::models::{GenericArgument, InterfaceReference, Ty, TyKind},
     span::{Spanned, Symbol},
 };
 
@@ -150,6 +150,32 @@ pub enum TypeError<'ctx> {
 }
 
 pub type SpannedError<'ctx> = Spanned<TypeError<'ctx>>;
+
+/// Explains a mismatch between two types that read the same but come from
+/// different copies of one package, such as two major versions.
+fn separate_copies_note<'ctx>(
+    gcx: Gcx<'ctx>,
+    expected: Ty<'ctx>,
+    found: Ty<'ctx>,
+) -> Option<String> {
+    let (TyKind::Adt(expected_def, _), TyKind::Adt(found_def, _)) = (expected.kind(), found.kind())
+    else {
+        return None;
+    };
+    let (expected_package, found_package) = (expected_def.id.package(), found_def.id.package());
+    if expected_package == found_package {
+        return None;
+    }
+    let (expected_name, expected_label) = gcx.package_label(expected_package)?;
+    let (found_name, found_label) = gcx.package_label(found_package)?;
+    // Same-named types of two different packages are not copies.
+    if expected_name != found_name {
+        return None;
+    }
+    Some(format!(
+        " (the expected type comes from {expected_label} and the found one from {found_label}; each copy of a package has its own types)"
+    ))
+}
 pub type SpannedErrorList<'ctx> = Vec<SpannedError<'ctx>>;
 
 impl<'ctx> TypeError<'ctx> {
@@ -166,11 +192,15 @@ impl<'ctx> TypeError<'ctx> {
                 )
             }
             TypeError::TyMismatch(ef) => {
-                format!(
-                    "expected {}, found {}",
-                    ef.expected.format(gcx),
-                    ef.found.format(gcx)
-                )
+                let expected = ef.expected.format(gcx);
+                let found = ef.found.format(gcx);
+                let mut message = format!("expected {expected}, found {found}");
+                if expected == found
+                    && let Some(note) = separate_copies_note(gcx, ef.expected, ef.found)
+                {
+                    message.push_str(&note);
+                }
+                message
             }
             TypeError::TupleArity(ef) => format!(
                 "expected tuple of length {}, found {}",
