@@ -452,14 +452,6 @@ impl<'a> Actor<'a> {
         requests: &[GitRequest<'a>],
     ) -> Result<(RPkg<'a>, NormalizedManifest), String> {
         let request_strings = normalized_request_strings(requests);
-        for request in requests {
-            if request.refspec.is_mutable() {
-                self.warn_once(format!(
-                    "dependency '{}' uses mutable selector '{}'",
-                    key.package.0, request.requested
-                ));
-            }
-        }
 
         let name = key.package.0.clone();
         let url = self.fetch_url(&key.package)?;
@@ -634,6 +626,18 @@ impl<'a> Actor<'a> {
                 "'{}' at {} is the package '{}', not '{}'",
                 url, revision, manifest.path.0, name
             ));
+        }
+
+        for request in requests {
+            // Published versions never change, so a version requirement on
+            // an indexed package is not mutable; Git tags and branches are.
+            let published = indexed && matches!(request.refspec, RefSpec::Version(_));
+            if request.refspec.is_mutable() && !published {
+                self.warn_once(format!(
+                    "dependency '{}' uses mutable selector '{}'",
+                    key.package.0, request.requested
+                ));
+            }
         }
 
         let dependency = self.intern_rdep(ResolvedPackage {
@@ -2260,5 +2264,24 @@ mod tests {
         let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
         assert!(ok, "{reported}");
         assert!(reported.contains("1.2.0 is yanked"), "{reported}");
+    }
+
+    #[test]
+    fn indexed_versions_are_not_mutable_selectors() {
+        let fixture = git_fixture("index-not-mutable", &dep_manifest(DEP, "1.2.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        assert!(!reported.contains("mutable selector"), "{reported}");
+    }
+
+    #[test]
+    fn git_tag_versions_are_mutable_selectors() {
+        // Tags can move, so a version resolved through them is mutable.
+        let package = "gitlab.com/example/dep";
+        let git = git_fixture_for("git-mutable", package, &dep_manifest(package, "1.2.0"));
+        let (ok, reported) = git.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        assert!(reported.contains("mutable selector"), "{reported}");
     }
 }
