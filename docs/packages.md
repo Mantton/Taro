@@ -192,7 +192,12 @@ upgrades keep it: `$TARO_CACHE` if set, otherwise `$XDG_CACHE_HOME/taro`, then
 
 Private repositories authenticate the way `git` does: HTTPS remotes use your
 Git credential helpers (for example `gh auth setup-git` or the macOS keychain),
-and SSH remotes use your SSH agent.
+and SSH remotes use your SSH agent. Helpers come from your system and global
+Git config, never from a project's own repository, and must answer within 30
+seconds; Taro never prompts, and needs `git` installed to use them. To pick
+an account, name it in the URL: `git = "https://alice@github.com/acme/private.git"`.
+A `git` URL cannot carry a password, token, query or fragment. The user name
+is not secret: it is recorded in `package.lock`, so never put a token there.
 
 A dependency's tree may not contain symlinks, submodules, `.git` paths, or two
 paths that differ only in case or Unicode normalization. Installed sources are

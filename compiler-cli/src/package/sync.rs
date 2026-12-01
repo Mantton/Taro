@@ -588,7 +588,7 @@ impl<'a> Actor<'a> {
                     let candidate = select_fixed(refs, &request.refspec).map_err(|err| {
                         format!(
                             "failed to resolve selector '{}' for '{}' from '{}': {}",
-                            request.requested, name, url, err
+                            request.requested, name, git::redact(&url), err
                         )
                     })?;
                     match &fixed {
@@ -677,7 +677,7 @@ impl<'a> Actor<'a> {
         } else {
             let store = git::open_store(&name)?;
             tree::read_text(&store, revision, MANIFEST_FILE)?.ok_or_else(|| {
-                format!("'{}' at {} has no {}", url, revision, MANIFEST_FILE)
+                format!("'{}' at {} has no {}", git::redact(&url), revision, MANIFEST_FILE)
             })?
         };
         // The Taro version is read before the rest of the manifest, so a
@@ -739,7 +739,7 @@ impl<'a> Actor<'a> {
         if manifest.path != key.package {
             return Err(format!(
                 "'{}' at {} is the package '{}', not '{}'",
-                url, revision, manifest.path.0, name
+                git::redact(&url), revision, manifest.path.0, name
             ));
         }
 
@@ -1199,7 +1199,7 @@ fn select_revision(
             format!(
                 "no tag for '{}' from '{}' satisfies all requests [{}]: {}",
                 key.package.0,
-                url,
+                git::redact(&url),
                 request_strings.join(", "),
                 err
             )
@@ -1212,7 +1212,7 @@ fn select_revision(
                 "failed to resolve selector '{}' for '{}' from '{}': {}",
                 refspec.request_string(),
                 key.package.0,
-                url,
+                git::redact(&url),
                 err
             )
         })?;
@@ -1221,7 +1221,7 @@ fn select_revision(
                 return Err(format!(
                     "conflicting selectors for '{}' from '{}' [{}] resolve to different revisions",
                     key.package.0,
-                    url,
+                    git::redact(&url),
                     request_strings.join(", ")
                 ));
             }
@@ -1236,7 +1236,7 @@ fn select_revision(
     }
 
     let mut selected = selected.ok_or_else(|| {
-        format!("no requests collected for '{}' from '{}'", key.package.0, url)
+        format!("no requests collected for '{}' from '{}'", key.package.0, git::redact(&url))
     })?;
     if !selected.routes.iter().any(|route| matches!(route, Route::Commit)) {
         selected.routes.push(Route::Commit);

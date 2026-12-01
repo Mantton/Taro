@@ -1343,6 +1343,7 @@ dependencies = [
  "blake3",
  "compiler",
  "git2",
+ "libc",
  "semver",
  "serde",
  "serde_json",
