@@ -7,9 +7,13 @@ use std::{
 
 use compiler::{
     compile::{config::PackageKind, source::DiskSources},
-    constants::MANIFEST_FILE,
+    constants::{MANIFEST_FILE, STD_PACKAGE_PATH},
     error::ReportedError,
-    package::manifest::Manifest,
+    package::{
+        manifest::{Manifest, import_alias},
+        toolchain,
+        utils::normalize_module_path,
+    },
 };
 
 use crate::{
@@ -125,13 +129,10 @@ pub fn run(arguments: TestArgs) -> CommandResult {
                 eprintln!("error: failed to create doctest src dir: {err}");
                 return Err(ReportedError);
             }
-            // The normal package resolver derives the import name from the final
-            // component of the library's identifier.
-            let manifest = format!(
-                "[package]\nname = \"local.test/doctests/example_{idx}\"\nkind = \"executable\"\n\n[require]\n{} = {{ path = {} }}\n",
-                toml::Value::String(pkg_name),
-                toml::Value::String(pkg_root.to_string_lossy().into_owned()),
-            );
+            let manifest = doctest_manifest(idx, &pkg_name, &pkg_root).map_err(|err| {
+                eprintln!("error: {err}");
+                ReportedError
+            })?;
             if let Err(err) = fs::write(case_dir.join(MANIFEST_FILE), manifest) {
                 eprintln!("error: failed to write doctest manifest: {err}");
                 return Err(ReportedError);
@@ -268,14 +269,32 @@ fn forward_common_flags(cmd: &mut Command, common: &crate::CommonCompileArgs) {
     }
 }
 
+/// The manifest of the package a library doctest builds in. It imports the
+/// library under the alias `taro add` would give it; its own name is not an
+/// identifier, so it never matches that alias.
+fn doctest_manifest(idx: usize, library: &str, root: &Path) -> Result<String, String> {
+    let alias = import_alias(library)?;
+    Ok(format!(
+        "[package]\nname = \"local.test/doctests/doctest-{idx}\"\ntaro = \"{}\"\nkind = \"executable\"\n\n[require]\n{} = {{ path = {}, alias = {} }}\n",
+        toolchain::for_new_package(),
+        toml::Value::String(library.to_string()),
+        toml::Value::String(root.to_string_lossy().into_owned()),
+        toml::Value::String(alias.to_string()),
+    ))
+}
+
 fn detect_library_package(source: &Path) -> Result<Option<(String, PathBuf)>, String> {
     let path = source.canonicalize().map_err(|err| err.to_string())?;
     for directory in path.ancestors().skip(1) {
         let manifest = directory.join(MANIFEST_FILE);
         if manifest.is_file() {
             let package = Manifest::parse(&manifest, &DiskSources)?.package;
-            if matches!(package.kind, PackageKind::Library | PackageKind::Both) && package.name != "github.com/taro/std" {
-                return Ok(Some((package.name.to_string(), directory.to_owned())));
+            // Any spelling the manifest allows, such as a URL.
+            let name = normalize_module_path(&package.name)?;
+            if matches!(package.kind, PackageKind::Library | PackageKind::Both)
+                && name != STD_PACKAGE_PATH
+            {
+                return Ok(Some((name, directory.to_owned())));
             }
             break;
         }
@@ -580,6 +599,30 @@ mod tests {
         let output = " -> target/case_0/src/main.tr:2:3\n -> src/main.tr:1:8\n -> dep/src/main.tr:1:9";
         assert_eq!(remap_locations(output, &tmp, Path::new("docs/main.tr"), &[12, 13]),
             " -> docs/main.tr:13:3\n -> docs/main.tr:12:8\n -> dep/src/main.tr:1:9");
+    }
+
+    #[test]
+    fn library_doctests_import_names_that_are_not_identifiers() {
+        let manifest = doctest_manifest(0, "github.com/acme/is-even", Path::new("/")).unwrap();
+        let parsed: Manifest = toml::from_str(&manifest).unwrap();
+        let normalized = parsed
+            .normalize(Path::new("/"), &compiler::compile::source::DiskSources)
+            .expect("the generated manifest is valid");
+        assert!(normalized.dependencies.contains_key("is_even"), "{manifest}");
+        assert!(manifest.contains("taro = "), "{manifest}");
+        for (library, alias) in [
+            ("github.com/acme/123", "_123"),
+            ("github.com/acme/func", "_func"),
+            ("github.com/acme/doctest_0", "doctest_0"),
+            ("https://github.com/acme/is-even.git", "is_even"),
+        ] {
+            let manifest = doctest_manifest(0, library, Path::new("/")).unwrap();
+            let normalized = toml::from_str::<Manifest>(&manifest)
+                .unwrap()
+                .normalize(Path::new("/"), &compiler::compile::source::DiskSources)
+                .unwrap_or_else(|e| panic!("{library}: {e}"));
+            assert!(normalized.dependencies.contains_key(alias), "{manifest}");
+        }
     }
 
     #[test]

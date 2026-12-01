@@ -505,8 +505,13 @@ fn add_release(
         Ok(entry) => entry,
         Err(e) => return Ok(Err(e)),
     };
+    let taro = match entry.taro() {
+        Ok(Some(taro)) => taro,
+        Ok(None) => return Ok(Err(missing_taro(None))),
+        Err(e) => return Ok(Err(format!("its index line {e}"))),
+    };
     for dep in &entry.deps {
-        if let Err(e) = check_dependency(index_dir, dep) {
+        if let Err(e) = check_dependency(index_dir, dep, &taro) {
             return Ok(Err(e));
         }
     }
@@ -801,9 +806,27 @@ fn check_size(store: &Repository, commit: Oid, limits: Limits) -> Result<(), Str
     Ok(())
 }
 
+/// New releases must say which Taro they are written for. `example` is a
+/// version to suggest; the bot suggests none, since its own pinned version
+/// says nothing about what the publisher uses.
+pub fn missing_taro(example: Option<&semver::Version>) -> String {
+    let mut message = format!(
+        "its {} has no `taro` field; add the Taro version the package is written for",
+        compiler::constants::MANIFEST_FILE
+    );
+    if let Some(example) = example {
+        message.push_str(&format!(", such as `taro = \"{example}\"`"));
+    }
+    message
+}
+
 /// A dependency must be an indexed package with a published, non-yanked
 /// version that satisfies it, so clients can resolve the release.
-fn check_dependency(index_dir: &Path, dep: &index::Dependency) -> Result<(), String> {
+fn check_dependency(
+    index_dir: &Path,
+    dep: &index::Dependency,
+    taro: &semver::Version,
+) -> Result<(), String> {
     // The name becomes a path below, so it must be a package name first.
     check_name(&dep.name).map_err(|e| format!("its dependency {e}"))?;
     let relative = index_path(&dep.name);
@@ -814,14 +837,17 @@ fn check_dependency(index_dir: &Path, dep: &index::Dependency) -> Result<(), Str
         ));
     };
     let listing = index::parse_listing(&relative, &text)?;
-    dependency_published(&listing, dep)
+    dependency_published(&listing, dep, taro)
 }
 
-/// Whether `listing` has a published, non-yanked version satisfying `dep`,
-/// which the sync bot requires of every dependency.
+/// Whether `listing` has a published, non-yanked version satisfying `dep`
+/// that is written for `taro` or an older Taro, which the sync bot requires
+/// of every dependency of a release written for `taro`. This checks direct
+/// dependencies only; it does not guarantee the whole graph resolves.
 pub fn dependency_published(
     listing: &index::Listing,
     dep: &index::Dependency,
+    taro: &semver::Version,
 ) -> Result<(), String> {
     let req = semver::VersionReq::parse(&dep.req).map_err(|e| {
         format!(
@@ -829,15 +855,31 @@ pub fn dependency_published(
             dep.req, dep.name
         )
     })?;
-    let satisfied = listing
+    let matching: Vec<_> = listing
         .entries
         .iter()
-        .any(|entry| !entry.yanked && entry.version().is_ok_and(|version| req.matches(&version)));
-    if satisfied {
+        .filter(|entry| !entry.yanked && entry.version().is_ok_and(|version| req.matches(&version)))
+        .collect();
+    if matching.is_empty() {
+        return Err(format!(
+            "no published version of its dependency '{}' satisfies {}",
+            dep.name, dep.req
+        ));
+    }
+    let written_for = |entry: &index::Entry| {
+        entry
+            .taro()
+            .ok()
+            .map(|declared| compiler::package::toolchain::declared(declared.as_ref()).clone())
+    };
+    if matching
+        .iter()
+        .any(|entry| written_for(entry).is_some_and(|declared| declared <= *taro))
+    {
         Ok(())
     } else {
         Err(format!(
-            "no published version of its dependency '{}' satisfies {}",
+            "every published version of its dependency '{}' that satisfies {} is written for a Taro newer than {taro}",
             dep.name, dep.req
         ))
     }
@@ -1086,7 +1128,7 @@ mod tests {
 
     fn manifest(package: &str, version: &str, require: &str) -> String {
         format!(
-            "[package]\nname = \"{package}\"\nversion = \"{version}\"\nkind = \"library\"\n{require}"
+            "[package]\nname = \"{package}\"\nversion = \"{version}\"\ntaro = \"0.1.0\"\nkind = \"library\"\n{require}"
         )
     }
 
@@ -1223,6 +1265,11 @@ mod tests {
 
     /// A valid index line for another package, with made-up hashes.
     fn other_line(version: &str, yanked: bool) -> String {
+        other_line_for(version, yanked, None)
+    }
+
+    /// [`other_line`] written for the Taro version `taro`.
+    fn other_line_for(version: &str, yanked: bool, taro: Option<&str>) -> String {
         serde_json::to_string(&index::Entry {
             schema: index::schema(),
             version: version.into(),
@@ -1230,6 +1277,7 @@ mod tests {
             commit: "1".repeat(40),
             tree_hash: format!("tree1:{}", "2".repeat(64)),
             deps: Vec::new(),
+            taro: taro.map(Into::into),
             repo_id: Some(9),
             yanked,
         })
@@ -1365,6 +1413,59 @@ mod tests {
             fixture.listing().entries[0].deps[0].name,
             "github.com/example/io"
         );
+    }
+
+    #[test]
+    fn releases_declare_their_taro_version() {
+        let fixture = fixture("bot-taro");
+        fixture.release(
+            "v1.0.0",
+            &manifest(PACKAGE, "1.0.0", "").replace("taro = \"0.1.0\"\n", ""),
+        );
+        let missing = fixture.sync();
+        assert_eq!(missing.outcome, Outcome::Rejected);
+        assert!(mentions(&missing, "has no `taro` field"), "{missing:?}");
+
+        fixture.release("v1.1.0", &manifest(PACKAGE, "1.1.0", ""));
+        let added = fixture.sync();
+        assert_eq!(added.outcome, Outcome::Changed, "{added:?}");
+        let listing = fixture.listing();
+        let entry = listing.entries.iter().find(|e| e.version == "1.1.0").unwrap();
+        assert_eq!(entry.taro.as_deref(), Some("0.1.0"));
+    }
+
+    #[test]
+    fn dependencies_must_build_on_the_release_taro_version() {
+        let fixture = fixture("bot-dep-taro");
+        let require = "\n[require]\n\"github.com/example/io\" = \"^1\"\n";
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", require));
+        let io = fixture.index.join("github.com/example/io.json");
+        std::fs::create_dir_all(io.parent().unwrap()).unwrap();
+        std::fs::write(&io, other_line_for("1.0.0", false, Some("0.2.0")) + "\n").unwrap();
+        let newer = fixture.sync();
+        assert_eq!(newer.outcome, Outcome::Rejected);
+        assert!(mentions(&newer, "written for a Taro newer than 0.1.0"), "{newer:?}");
+
+        // A line without `taro` is written for 0.1.0.
+        std::fs::write(
+            &io,
+            other_line_for("1.0.0", false, Some("0.2.0")) + "\n" + &other_line("1.1.0", false) + "\n",
+        )
+        .unwrap();
+        assert_eq!(fixture.sync().outcome, Outcome::Changed);
+    }
+
+    #[test]
+    fn releases_with_unusable_aliases_are_refused() {
+        let fixture = fixture("bot-alias");
+        let io = fixture.index.join("github.com/example/io.json");
+        std::fs::create_dir_all(io.parent().unwrap()).unwrap();
+        std::fs::write(&io, other_line("1.0.0", false) + "\n").unwrap();
+        let require = "\n[require]\n\"github.com/example/io\" = { version = \"^1\", alias = \"match\" }\n";
+        fixture.release("v1.0.0", &manifest(PACKAGE, "1.0.0", require));
+        let refused = fixture.sync();
+        assert_eq!(refused.outcome, Outcome::Rejected);
+        assert!(mentions(&refused, "`match` is not a valid alias"), "{refused:?}");
     }
 
     #[test]

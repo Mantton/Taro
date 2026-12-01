@@ -51,8 +51,17 @@ and on `v*` tags:
 
 ## Publishing a release
 
-1. Set the version in `compiler-cli/Cargo.toml` (it is what `taro --version`
-   prints and what names the archives) and commit.
+1. Set `[workspace.package] version` in the root `Cargo.toml`. It is what
+   `taro --version` prints, what names the archives, and the version the
+   compiler compares with each package's `taro` field. Record it in both
+   lockfiles, which the SDK build uses with `--locked`:
+   `cargo update --workspace` and
+   `cargo update -p compiler --manifest-path taro-lsp/Cargo.toml`.
+   If this release stops building packages written for older versions, also
+   move `OLDEST_COMPATIBLE` in `compiler/src/package/toolchain.rs` forward and
+   raise `taro` in `std/package.toml` and in any other manifest in this
+   repository below the new floor; a manifest without `taro` counts as 0.1.0,
+   so most fixtures, benchmarks and showcase packages need the field added. Commit it all together.
 2. Push a matching tag, e.g. `git tag v0.2.0 && git push origin v0.2.0`.
 3. When the workflow finishes, review the draft release on GitHub and publish
    it. The installer picks the newest release, previews included.

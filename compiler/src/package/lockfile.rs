@@ -141,8 +141,16 @@ pub fn write(path: &Path, lock: &LockFile) -> Result<(), String> {
         .map_err(|e| format!("failed to write lockfile '{}': {}", path.display(), e))
 }
 
+/// Whether two locks select the same packages. `generated_by` records which
+/// Taro wrote a lock, not what it selects, so a lock written by another
+/// compatible Taro is not out of date.
 pub fn equivalent(a: &LockFile, b: &LockFile) -> bool {
-    a.clone().normalized() == b.clone().normalized()
+    let content = |lock: &LockFile| {
+        let mut lock = lock.clone().normalized();
+        lock.generated_by.clear();
+        lock
+    };
+    content(a) == content(b)
 }
 
 /// A path dependency's location as the lock records it: relative to the
@@ -261,6 +269,13 @@ mod tests {
         write(&path, &file).expect("write");
         let loaded = super::load(&path).expect("load").expect("exists");
         assert!(equivalent(&file, &loaded));
+    }
+
+    #[test]
+    fn locks_from_other_taro_versions_are_not_drift() {
+        let mut written = LockFile::new();
+        written.generated_by = "taro 0.0.9".into();
+        assert!(equivalent(&written, &LockFile::new()));
     }
 
     #[test]

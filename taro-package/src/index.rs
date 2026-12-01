@@ -9,6 +9,7 @@ use compiler::{
     constants::MANIFEST_FILE,
     package::{
         manifest::{Manifest, ManifestDependency},
+        toolchain,
         utils::{cache_home, get_package_name, normalize_module_path},
     },
 };
@@ -56,6 +57,11 @@ pub struct Entry {
     pub commit: String,
     pub tree_hash: String,
     pub deps: Vec<Dependency>,
+    /// The Taro version the release was written for, from its manifest.
+    /// Lines without it mean `toolchain::UNDECLARED`, so every line written
+    /// before the field existed keeps its encoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub taro: Option<String>,
     /// The GitHub repository ID, pinned by the sync bot when the package is
     /// first published. `describe` cannot know it; every published line has it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -67,6 +73,22 @@ impl Entry {
     pub fn version(&self) -> Result<semver::Version, String> {
         semver::Version::parse(&self.version)
             .map_err(|e| format!("has an invalid version '{}': {e}", self.version))
+    }
+
+    /// The `taro` version the line records, if any.
+    pub fn taro(&self) -> Result<Option<semver::Version>, String> {
+        let Some(taro) = &self.taro else {
+            return Ok(None);
+        };
+        let version = semver::Version::parse(taro)
+            .map_err(|e| format!("has an invalid taro version '{taro}': {e}"))?;
+        toolchain::validate(&version).map_err(|e| format!("has an invalid taro version: {e}"))?;
+        Ok(Some(version))
+    }
+
+    /// Whether this Taro can build the release.
+    pub fn buildable(&self) -> bool {
+        self.taro().is_ok_and(|taro| toolchain::buildable(taro.as_ref()))
     }
 
     pub fn revision(&self) -> Result<Oid, String> {
@@ -89,6 +111,7 @@ impl Entry {
             return Err(format!("says the tag `{}` is version {version}", self.tag));
         }
         self.revision()?;
+        self.taro()?;
         let digest = self
             .tree_hash
             .strip_prefix(tree::SCHEME)
@@ -157,6 +180,10 @@ pub fn parse_listing(path: &str, text: &str) -> Result<Listing, String> {
         }
         if schema != u64::from(SCHEMA) {
             return Err(format!("{location} uses unknown schema {schema}"));
+        }
+        // A missing `taro` means 0.1.0; a present one must be a version.
+        if value.get("taro").is_some_and(|taro| !taro.is_string()) {
+            return Err(format!("{location} has a `taro` that is not a version string"));
         }
         let entry: Entry =
             serde_json::from_value(value).map_err(|e| format!("{location} is invalid: {e}"))?;
@@ -307,14 +334,45 @@ impl Index {
     }
 }
 
-/// The highest non-yanked version satisfying every requirement, limited to
-/// versions published from `at` when other selectors fixed the commit.
+/// The release [`select`] chose, and the newest release it skipped because
+/// this Taro cannot build it, if that one is newer.
+#[derive(Debug)]
+pub struct Selected<'l> {
+    pub entry: &'l Entry,
+    pub skipped: Option<&'l Entry>,
+}
+
+impl Selected<'_> {
+    /// A note about the newer release that needs another Taro.
+    pub fn skipped_note(&self, package: &str) -> Option<String> {
+        let skipped = self.skipped?;
+        Some(format!(
+            "'{package}' {} is written for Taro {}, which this Taro ({}) cannot build; using {}",
+            skipped.version,
+            skipped.taro.clone().unwrap_or_else(|| toolchain::UNDECLARED.to_string()),
+            toolchain::running(),
+            self.entry.version
+        ))
+    }
+}
+
+/// The highest non-yanked version this Taro can build that satisfies every
+/// requirement, limited to versions published from `at` when other
+/// selectors fixed the commit. The range, yank status and commit narrow the
+/// candidates before buildability, so a message about the Taro version only
+/// ever names a release that would otherwise be chosen.
 pub fn select<'l>(
     listing: &'l Listing,
     reqs: &[semver::VersionReq],
     at: Option<Oid>,
-) -> Result<&'l Entry, String> {
+) -> Result<Selected<'l>, String> {
     let mut best: Option<(semver::Version, &Entry)> = None;
+    let mut best_any: Option<(semver::Version, &Entry)> = None;
+    let newer = |version: &semver::Version, current: &Option<(semver::Version, &Entry)>| {
+        current
+            .as_ref()
+            .is_none_or(|(current, _)| version.cmp_precedence(current).is_gt())
+    };
     for entry in listing.entries.iter().filter(|entry| !entry.yanked) {
         let version = entry.version()?;
         if !reqs.iter().all(|req| req.matches(&version)) {
@@ -323,31 +381,43 @@ pub fn select<'l>(
         if at.is_some_and(|at| entry.revision().ok() != Some(at)) {
             continue;
         }
-        if best
-            .as_ref()
-            .is_none_or(|(current, _)| version.cmp_precedence(current).is_gt())
-        {
+        if newer(&version, &best_any) {
+            best_any = Some((version.clone(), entry));
+        }
+        if entry.buildable() && newer(&version, &best) {
             best = Some((version, entry));
         }
     }
-    best.map(|(_, entry)| entry).ok_or_else(|| {
-        let reqs = reqs
-            .iter()
-            .map(ToString::to_string)
-            .collect::<Vec<_>>()
-            .join(", ");
-        let mut message = match at {
-            Some(at) => format!("no published version at {at} satisfies {reqs}"),
-            None => format!("no published version satisfies {reqs}"),
-        };
-        if listing.newer_schema > 0 {
-            message.push_str(&format!(
-                " ({} listed versions need a newer taro)",
-                listing.newer_schema
-            ));
-        }
-        message
-    })
+    if let Some((_, entry)) = best {
+        let skipped = best_any
+            .map(|(_, newest)| newest)
+            .filter(|newest| !std::ptr::eq(*newest, entry));
+        return Ok(Selected { entry, skipped });
+    }
+    if let Some((_, newest)) = best_any {
+        return Err(format!(
+            "version {} is written for Taro {}, and no matching version builds on this Taro ({})",
+            newest.version,
+            newest.taro.clone().unwrap_or_else(|| toolchain::UNDECLARED.to_string()),
+            toolchain::running()
+        ));
+    }
+    let reqs = reqs
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    let mut message = match at {
+        Some(at) => format!("no published version at {at} satisfies {reqs}"),
+        None => format!("no published version satisfies {reqs}"),
+    };
+    if listing.newer_schema > 0 {
+        message.push_str(&format!(
+            " ({} listed versions need a newer taro)",
+            listing.newer_schema
+        ));
+    }
+    Err(message)
 }
 
 /// The dependencies `manifest` publishes. Only plain version requirements on
@@ -460,6 +530,7 @@ pub fn describe(repo: &Repository, name: &str, tag: &str) -> Result<Entry, Strin
         commit: commit.to_string(),
         tree_hash,
         deps,
+        taro: manifest.package.taro.as_ref().map(ToString::to_string),
         repo_id: None,
         yanked: false,
     })
@@ -510,6 +581,7 @@ mod tests {
             commit: "c".repeat(40),
             tree_hash: "tree1:ab".into(),
             deps: vec![dep("github.com/acme/io", "^0.3", "io")],
+            taro: None,
             repo_id: Some(123),
             yanked: false,
         };
@@ -519,5 +591,81 @@ mod tests {
         );
         assert_eq!(serde_json::to_string(&entry).unwrap(), line);
         assert_eq!(serde_json::from_str::<Entry>(&line).unwrap(), entry);
+
+        // The `taro` field goes after `deps`; lines without it are unchanged.
+        let entry = Entry {
+            taro: Some("0.1.0".into()),
+            yanked: true,
+            ..entry
+        };
+        let line = format!(
+            r#"{{"schema":1,"version":"1.2.0","tag":"v1.2.0","commit":"{}","tree_hash":"tree1:ab","deps":[{{"name":"github.com/acme/io","req":"^0.3","alias":"io"}}],"taro":"0.1.0","repo_id":123,"yanked":true}}"#,
+            "c".repeat(40)
+        );
+        assert_eq!(serde_json::to_string(&entry).unwrap(), line);
+        assert_eq!(serde_json::from_str::<Entry>(&line).unwrap(), entry);
+    }
+
+    fn release(version: &str, taro: Option<&str>) -> Entry {
+        Entry {
+            schema: 1,
+            version: version.into(),
+            tag: format!("v{version}"),
+            commit: "c".repeat(40),
+            tree_hash: format!("tree1:{}", "a".repeat(64)),
+            deps: Vec::new(),
+            taro: taro.map(Into::into),
+            repo_id: Some(1),
+            yanked: false,
+        }
+    }
+
+    #[test]
+    fn selection_skips_releases_this_taro_cannot_build() {
+        let listing = super::Listing {
+            entries: vec![
+                release("1.0.0", None),
+                release("1.1.0", Some("0.1.0")),
+                release("1.2.0", Some("99.0.0")),
+            ],
+            lines: vec![0, 1, 2],
+            newer_schema: 0,
+        };
+        let req = |text: &str| vec![semver::VersionReq::parse(text).unwrap()];
+        let selected = super::select(&listing, &req("^1"), None).unwrap();
+        assert_eq!(selected.entry.version, "1.1.0");
+        let note = selected.skipped_note("github.com/acme/x").expect("a note");
+        assert!(note.contains("1.2.0 is written for Taro 99.0.0"), "{note}");
+
+        let selected = super::select(&listing, &req("~1.1"), None).unwrap();
+        assert!(selected.skipped.is_none());
+
+        let err = super::select(&listing, &req("^1.2"), None).unwrap_err();
+        assert!(err.contains("version 1.2.0 is written for Taro 99.0.0"), "{err}");
+        // A fixed commit narrows first, so the error names its release.
+        let mut fixed = listing.clone();
+        fixed.entries[2].commit = "d".repeat(40);
+        let at = Some(git2::Oid::from_str(&"d".repeat(40)).unwrap());
+        let err = super::select(&fixed, &req("^1"), at).unwrap_err();
+        assert!(err.contains("version 1.2.0 is written for Taro 99.0.0"), "{err}");
+    }
+
+    #[test]
+    fn a_present_taro_field_must_be_a_version() {
+        let mut line = serde_json::to_value(release("1.0.0", None)).unwrap();
+        let text = serde_json::to_string(&line).unwrap();
+        let listing = super::parse_listing("x.json", &text).expect("omitted means 0.1.0");
+        assert_eq!(listing.entries[0].taro, None);
+        line["taro"] = serde_json::Value::Null;
+        let text = serde_json::to_string(&line).unwrap();
+        let err = super::parse_listing("x.json", &text).unwrap_err();
+        assert!(err.contains("not a version string"), "{err}");
+    }
+
+    #[test]
+    fn lines_with_invalid_taro_versions_are_rejected() {
+        assert!(release("1.0.0", Some("0.1.0-beta")).validate().is_err());
+        assert!(release("1.0.0", Some("one")).validate().is_err());
+        assert!(release("1.0.0", Some("0.1.0")).validate().is_ok());
     }
 }

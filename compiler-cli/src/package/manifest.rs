@@ -1,5 +1,6 @@
 pub use compiler::package::manifest::{
     Manifest, NormalizedManifest, PackageIdentifier, RefSpec, SourceSpec, UnresolvedDependency,
+    read_declared,
 };
 
 use crate::package::utils::{cache_home, get_package_name};

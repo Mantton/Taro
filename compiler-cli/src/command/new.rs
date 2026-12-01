@@ -86,9 +86,11 @@ fn write_manifest(path: &Path, package_name: &str, kind: NewProjectKind) -> Comp
         r#"[package]
 name = "{}"
 version = "0.1.0"
+taro = "{}"
 kind = "{}"
 "#,
         package_name,
+        compiler::package::toolchain::for_new_package(),
         kind.manifest_kind()
     )
     .map_err(|e| {
@@ -186,7 +188,10 @@ mod tests {
             assert_eq!(project_path, PathBuf::from("app"));
             assert_eq!(
                 read_to_string(root.join(&project_path).join("package.toml")).expect("manifest"),
-                "[package]\nname = \"github.com/acme/app\"\nversion = \"0.1.0\"\nkind = \"executable\"\n\n"
+                format!(
+                    "[package]\nname = \"github.com/acme/app\"\nversion = \"0.1.0\"\ntaro = \"{}\"\nkind = \"executable\"\n\n",
+                    compiler::package::toolchain::for_new_package()
+                )
             );
             assert_eq!(
                 read_to_string(root.join(&project_path).join("src/main.tr")).expect("main"),
@@ -207,7 +212,10 @@ mod tests {
             assert_eq!(project_path, PathBuf::from("lib"));
             assert_eq!(
                 read_to_string(root.join(&project_path).join("package.toml")).expect("manifest"),
-                "[package]\nname = \"github.com/acme/lib\"\nversion = \"0.1.0\"\nkind = \"library\"\n\n"
+                format!(
+                    "[package]\nname = \"github.com/acme/lib\"\nversion = \"0.1.0\"\ntaro = \"{}\"\nkind = \"library\"\n\n",
+                    compiler::package::toolchain::for_new_package()
+                )
             );
             assert_eq!(
                 read_to_string(root.join(&project_path).join("src/lib.tr")).expect("lib"),
@@ -227,7 +235,10 @@ mod tests {
             assert_eq!(project_path, PathBuf::from("app"));
             assert_eq!(
                 read_to_string(root.join(&project_path).join("package.toml")).expect("manifest"),
-                "[package]\nname = \"github.com/acme/app\"\nversion = \"0.1.0\"\nkind = \"both\"\n\n"
+                format!(
+                    "[package]\nname = \"github.com/acme/app\"\nversion = \"0.1.0\"\ntaro = \"{}\"\nkind = \"both\"\n\n",
+                    compiler::package::toolchain::for_new_package()
+                )
             );
             assert_eq!(
                 read_to_string(root.join(&project_path).join("src/main/main.tr")).expect("main"),

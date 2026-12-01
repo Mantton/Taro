@@ -3,16 +3,17 @@ use crate::package::{
     index,
     lockfile::{self, LoadError, LockFile, LockPackage, LockSourceType},
     manifest::{
-        DependencyGraph, Manifest, NormalizedManifest, PackageIdentifier, RefSpec, ResolvedPackage,
+        DependencyGraph, Manifest, NormalizedManifest, read_declared, PackageIdentifier, RefSpec, ResolvedPackage,
         ResolvedSource, SourceSpec, UnresolvedDependency, ValidatedDependencyGraph, installed_path,
     },
     tree,
     utils::{cache_home, derive_git_url},
 };
 use compiler::{
-    compile::source::DiskSources,
+    compile::source::{DiskSources, SourceProvider},
     constants::{LOCK_FILE, MANIFEST_FILE},
     error::{CompileResult, ReportedError},
+    package::toolchain,
 };
 use ecow::EcoString;
 use petgraph::algo::toposort;
@@ -82,6 +83,28 @@ pub fn sync_dependencies(
     root: PathBuf,
     options: SyncOptions,
 ) -> Result<ValidatedDependencyGraph, ReportedError> {
+    sync(root, options, true, None)
+}
+
+/// Resolves the package at `root` from scratch, as a fresh consumer would,
+/// without reading or writing its lockfile, against `index` as it stands.
+pub fn resolve_fresh(
+    root: PathBuf,
+    index: index::Index,
+) -> Result<ValidatedDependencyGraph, ReportedError> {
+    let options = SyncOptions {
+        update_lock: true,
+        ..SyncOptions::default()
+    };
+    sync(root, options, false, Some(index))
+}
+
+fn sync(
+    root: PathBuf,
+    options: SyncOptions,
+    use_lock: bool,
+    index: Option<index::Index>,
+) -> Result<ValidatedDependencyGraph, ReportedError> {
     let root = std::fs::canonicalize(&root).map_err(|e| {
         eprintln!(
             "error: failed to canonicalize root path '{}': {}",
@@ -92,7 +115,12 @@ pub fn sync_dependencies(
     })?;
 
     let lock_path = root.join(LOCK_FILE);
-    let existing_lock = match lockfile::load(&lock_path) {
+    let loaded = if use_lock {
+        lockfile::load(&lock_path)
+    } else {
+        Ok(None)
+    };
+    let existing_lock = match loaded {
         Ok(lock) => lock,
         Err(LoadError::Outdated(version)) if !options.strict_mode() => {
             eprintln!(
@@ -141,14 +169,20 @@ pub fn sync_dependencies(
         transports: Default::default(),
         remote_refs: Default::default(),
         verified_installs: Default::default(),
-        index: None,
+        index,
         installed_tree_hashes: Default::default(),
         warnings: Default::default(),
         cache_lock: None,
+        unlocked: Default::default(),
+        taro_notes: Default::default(),
     };
 
     let graph = actor.sync(root)?;
+    actor.keep_final_taro_notes();
     actor.emit_warnings();
+    if !use_lock {
+        return Ok(graph);
+    }
 
     let desired_lock = actor.build_lockfile().map_err(|e| {
         eprintln!("error: failed to build lockfile: {}", e);
@@ -208,6 +242,12 @@ struct Actor<'arena> {
     installed_tree_hashes: FxHashMap<RPkg<'arena>, String>,
     warnings: FxHashSet<String>,
     cache_lock: Option<std::fs::File>,
+    /// Packages whose locked selection this Taro cannot build, so they
+    /// resolve again as if they were not locked.
+    unlocked: FxHashSet<EcoString>,
+    /// Notes about newer releases this Taro cannot build, by package and the
+    /// revision selected instead. Only those for final selections are shown.
+    taro_notes: FxHashMap<EcoString, (git2::Oid, String)>,
 }
 
 struct Arenas {
@@ -265,19 +305,50 @@ impl<'a> Actor<'a> {
     fn warn_once(&mut self, warning: impl Into<String>) {
         self.warnings.insert(warning.into());
     }
+
+    /// Keeps the notes about skipped releases whose selection survived
+    /// resolution; a later pass may have chosen another version.
+    fn keep_final_taro_notes(&mut self) {
+        let notes = std::mem::take(&mut self.taro_notes);
+        for (name, (revision, note)) in notes {
+            let selected = self.package_dependencies.keys().any(|selection| {
+                selection.package.0 == name
+                    && matches!(&selection.source, ResolvedSource::Git { revision: r, .. } if *r == revision)
+            });
+            if selected {
+                self.warn_once(note);
+            }
+        }
+    }
+}
+
+/// Reads the manifest of the package at `root`, first checking that this Taro
+/// builds it, so a manifest written for a newer Taro reports that rather than
+/// what this Taro cannot read. `package` names it in errors; the root's own
+/// name is used when it is `None`.
+fn read_manifest(root: &std::path::Path, package: Option<&str>) -> Result<Manifest, String> {
+    let path = root.join(MANIFEST_FILE);
+    let source = DiskSources
+        .read_text(&path)
+        .map_err(|e| format!("failed to read manifest file {:?}, {}", path, e))?;
+    let text = source.text();
+    let declared = read_declared(text)
+        .map_err(|e| format!("failed to parse manifest file {:?}, {}", path, e))?;
+    let name = package
+        .map(EcoString::from)
+        .or(declared.name)
+        .unwrap_or_else(|| root.display().to_string().into());
+    toolchain::check(&name, declared.taro.as_ref())?;
+    toml::from_str::<Manifest>(text)
+        .map_err(|e| format!("failed to parse manifest file {:?}, {}", path, e))
 }
 
 impl<'a> Actor<'a> {
     fn load_root_package(&mut self, root_path: PathBuf) -> CompileResult<RPkg<'a>> {
-        let root_manifest =
-            Manifest::parse(&root_path.join(MANIFEST_FILE), &DiskSources).map_err(|e| {
-            eprintln!(
-                "error: failed to parse manifest at '{}': {}",
-                root_path.display(),
-                e
-            );
+        let root_manifest = read_manifest(&root_path, None).map_err(|e| {
+            report("error", &e);
             ReportedError
-            })?;
+        })?;
         let root_manifest = root_manifest
             .normalize(&root_path, &DiskSources)
             .map_err(|e| {
@@ -346,7 +417,7 @@ impl<'a> Actor<'a> {
                     match &udep.source {
                         SourceSpec::Path { .. } => {
                             let selection = self.resolve_path_dependency(udep).map_err(|err| {
-                                eprintln!("error: failed to resolve path dependency: {}", err);
+                                report("error", &format!("failed to resolve path dependency: {err}"));
                                 ReportedError
                             })?;
                             self.resolution_map.insert(udep, selection);
@@ -421,7 +492,7 @@ impl<'a> Actor<'a> {
                 dependency.package.0
             ));
         };
-        let manifest = Manifest::parse(&abs.join(MANIFEST_FILE), &DiskSources)?;
+        let manifest = read_manifest(abs, Some(&dependency.package.0))?;
         let manifest = manifest.normalize(abs, &DiskSources)?;
         let dependency = self.intern_rdep(ResolvedPackage {
             package: dependency.package.clone(),
@@ -455,7 +526,7 @@ impl<'a> Actor<'a> {
 
         let name = key.package.0.clone();
         let url = self.fetch_url(&key.package)?;
-        let lock_hit = if self.options.update_lock {
+        let lock_hit = if self.options.update_lock || self.unlocked.contains(&name) {
             None
         } else {
             self.lockfile.as_ref().and_then(|lock| {
@@ -531,9 +602,18 @@ impl<'a> Actor<'a> {
                         None => fixed = Some((candidate.revision, request.requested.to_string())),
                     }
                 }
-                let entry = index::select(&listing, &version_reqs, fixed.map(|(revision, _)| revision))
-                    .map_err(|e| format!("'{}': {} in the package index", name, e))?
-                    .clone();
+                let selected =
+                    index::select(&listing, &version_reqs, fixed.map(|(revision, _)| revision))
+                        .map_err(|e| format!("'{}': {} in the package index", name, e))?;
+                let entry = selected.entry.clone();
+                match selected.skipped_note(&name) {
+                    Some(note) => {
+                        self.taro_notes.insert(name.clone(), (entry.revision()?, note));
+                    }
+                    None => {
+                        self.taro_notes.remove(&name);
+                    }
+                }
                 let revision = entry.revision()?;
                 // The release tag must still point at the indexed commit, even
                 // when the store already has it: this rejects a moved tag, and
@@ -600,6 +680,41 @@ impl<'a> Actor<'a> {
                 format!("'{}' at {} has no {}", url, revision, MANIFEST_FILE)
             })?
         };
+        // The Taro version is read before the rest of the manifest, so a
+        // manifest written for a newer Taro reports that rather than what this
+        // Taro cannot read, and a locked one can still be replaced. An invalid
+        // one is an error, never a reason to resolve again.
+        let declared = read_declared(&manifest_text)
+            .map_err(|e| {
+                let mut message =
+                    format!("the manifest of '{}' at {} is invalid: {}", name, revision, e);
+                if locked_hash.is_some() {
+                    message.push_str("; `--update-lock` resolves it again");
+                }
+                message
+            })?
+            .taro;
+        if let Some(entry) = &index_entry {
+            // Compared by meaning: a missing `taro` is 0.1.0 on either side,
+            // so lines written before the field existed still match.
+            if toolchain::declared(declared.as_ref()) != toolchain::declared(entry.taro()?.as_ref()) {
+                return Err(format!(
+                    "the Taro version in the manifest of '{}' {} differs from its package index entry",
+                    name, entry.version
+                ));
+            }
+        }
+        if !toolchain::buildable(declared.as_ref()) {
+            // A locked selection this Taro cannot build is a lock miss: the
+            // package resolves again, unless the lock may not change.
+            if locked_hash.is_some()
+                && !self.options.strict_mode()
+                && self.unlocked.insert(name.clone())
+            {
+                return self.resolve_git_group(key, requests);
+            }
+            toolchain::check(&name, declared.as_ref())?;
+        }
         let manifest = toml::from_str::<Manifest>(&manifest_text).map_err(|e| {
             format!("failed to parse the manifest of '{}' at {}: {}", name, revision, e)
         })?;
@@ -2264,6 +2379,284 @@ mod tests {
         let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
         assert!(ok, "{reported}");
         assert!(reported.contains("1.2.0 is yanked"), "{reported}");
+    }
+
+    fn dep_manifest_for_taro(package: &str, version: &str, taro: &str) -> String {
+        format!("{}taro = \"{taro}\"\n", dep_manifest(package, version))
+    }
+
+    #[test]
+    fn releases_this_taro_cannot_build_are_skipped_with_a_note() {
+        let fixture = git_fixture("taro-skip", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v1.3.0", &dep_manifest_for_taro(DEP, "1.3.0", "99.0.0"));
+        fixture.publish(&[fixture.describe("v1.2.0"), fixture.describe("v1.3.0")]);
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        assert_eq!(fixture.locked_revision(), Some(fixture.revision.to_string()));
+        assert!(reported.contains("1.3.0 is written for Taro 99.0.0"), "{reported}");
+
+        fixture.remove_lock();
+        fixture.require("version = \"^1.3\"", "");
+        fixture.sync_fails_with(
+            SyncOptions::default(),
+            "version 1.3.0 is written for Taro 99.0.0, and no matching version builds",
+        );
+    }
+
+    #[test]
+    fn indexed_taro_versions_must_match_the_manifest() {
+        // A line without `taro` says 0.1.0, which this manifest contradicts.
+        let fixture = git_fixture(
+            "taro-index-mismatch",
+            &dep_manifest_for_taro(DEP, "1.2.0", "99.0.0"),
+        );
+        let mut entry = fixture.describe("v1.2.0");
+        entry.taro = None;
+        fixture.publish(&[entry]);
+        fixture.sync_fails_with(
+            SyncOptions::default(),
+            "the Taro version in the manifest of 'github.com/example/dep' 1.2.0 differs",
+        );
+    }
+
+    #[test]
+    fn lines_without_a_taro_version_match_manifests_declaring_the_first() {
+        // As written by a sync bot from before the field existed.
+        let fixture = git_fixture(
+            "taro-index-undeclared",
+            &dep_manifest_for_taro(DEP, "1.2.0", "0.1.0"),
+        );
+        let mut entry = fixture.describe("v1.2.0");
+        entry.taro = None;
+        fixture.publish(&[entry]);
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+    }
+
+    #[test]
+    fn manifests_without_a_taro_version_match_lines_declaring_the_first() {
+        let fixture = git_fixture("taro-index-undeclared-manifest", &dep_manifest(DEP, "1.2.0"));
+        let mut entry = fixture.describe("v1.2.0");
+        entry.taro = Some("0.1.0".into());
+        fixture.publish(&[entry]);
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+    }
+
+    #[test]
+    fn git_selections_this_taro_cannot_build_are_errors() {
+        let fixture = git_fixture_for(
+            "taro-git",
+            "gitlab.com/example/dep",
+            &dep_manifest_for_taro("gitlab.com/example/dep", "1.2.0", "99.0.0"),
+        );
+        fixture.sync_fails_with(SyncOptions::default(), "newer than this Taro");
+    }
+
+    #[test]
+    fn roots_this_taro_cannot_build_are_errors() {
+        let fixture = git_fixture("taro-root", &dep_manifest(DEP, "1.2.0"));
+        let manifest = fixture.root.join("package.toml");
+        let text = std::fs::read_to_string(&manifest).unwrap();
+        std::fs::write(&manifest, text.replace("kind = ", "taro = \"99.0.0\"\nkind = ")).unwrap();
+        fixture.sync_fails_with(SyncOptions::default(), "newer than this Taro");
+        // Reported even when this Taro cannot read the rest of the manifest.
+        let unreadable = text.replace("kind = \"executable\"", "taro = \"99.0.0\"\nkind = \"plugin\"");
+        assert_ne!(unreadable, text);
+        std::fs::write(&manifest, unreadable).unwrap();
+        fixture.sync_fails_with(SyncOptions::default(), "newer than this Taro");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manifests_that_are_not_regular_files_are_rejected() {
+        let workspace = TempDir::new("taro-fifo-manifest");
+        let status = std::process::Command::new("mkfifo")
+            .arg(workspace.join("package.toml"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+        // Reading a FIFO with no writer would block forever.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let root = workspace.to_path_buf();
+        std::thread::spawn(move || {
+            let _ = sender.send(super::read_manifest(&root, None).map(|_| ()));
+        });
+        let result = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading the manifest returned");
+        let err = result.unwrap_err();
+        assert!(err.contains("expected a regular file"), "{err}");
+    }
+
+    #[test]
+    fn locked_manifests_with_invalid_taro_versions_are_errors() {
+        const LAB: &str = "gitlab.com/example/dep";
+        let fixture = git_fixture_for("taro-locked-invalid", LAB, &dep_manifest(LAB, "1.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        let invalid = fixture.release("v1.3.0", &dep_manifest_for_taro(LAB, "1.3.0", "99.0.0-beta"));
+        let upstream = Repository::open(&fixture.upstream).unwrap();
+        let mut lock = fixture.lock();
+        let entry = &mut lock.package[0];
+        entry.revision = Some(invalid.to_string());
+        entry.tree_hash = Some(crate::package::tree::hash_commit(&upstream, invalid).unwrap());
+        entry.tag = Some("v1.3.0".into());
+        entry.version = Some("1.3.0".into());
+        lockfile::write(&fixture.root.join("package.lock"), &lock).unwrap();
+        // Not a version this Taro cannot build, which would resolve again,
+        // but a manifest no Taro accepts.
+        fixture.sync_fails_with(SyncOptions::default(), "must be a release version");
+    }
+
+    #[test]
+    fn locked_selections_this_taro_cannot_build_resolve_again() {
+        let fixture = git_fixture("taro-locked", &dep_manifest(DEP, "1.2.0"));
+        let newer = fixture.release("v1.3.0", &dep_manifest_for_taro(DEP, "1.3.0", "99.0.0"));
+        fixture.publish(&[fixture.describe("v1.2.0"), fixture.describe("v1.3.0")]);
+        assert!(fixture.sync(SyncOptions::default()));
+        // A lock that selects the release this Taro cannot build, as one
+        // written by a newer Taro would.
+        let mut lock = fixture.lock();
+        let upstream = Repository::open(&fixture.upstream).unwrap();
+        let entry = &mut lock.package[0];
+        entry.revision = Some(newer.to_string());
+        entry.tree_hash = Some(crate::package::tree::hash_commit(&upstream, newer).unwrap());
+        entry.tag = Some("v1.3.0".into());
+        entry.version = Some("1.3.0".into());
+        lockfile::write(&fixture.root.join("package.lock"), &lock).unwrap();
+
+        fixture.sync_fails_with(LOCKED, "newer than this Taro");
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        assert_eq!(fixture.locked_revision(), Some(fixture.revision.to_string()));
+    }
+
+    #[test]
+    fn locked_manifests_from_newer_taros_are_replaced_even_when_unreadable() {
+        let fixture = git_fixture("taro-locked-unreadable", &dep_manifest(DEP, "1.2.0"));
+        // A newer Taro's manifest this Taro cannot read: an unknown kind.
+        let newer = fixture.release(
+            "v1.3.0",
+            &dep_manifest_for_taro(DEP, "1.3.0", "99.0.0").replace("\"library\"", "\"plugin\""),
+        );
+        let upstream = Repository::open(&fixture.upstream).unwrap();
+        let tree_hash = crate::package::tree::hash_commit(&upstream, newer).unwrap();
+        let mut unreadable = fixture.describe("v1.2.0");
+        unreadable.version = "1.3.0".into();
+        unreadable.tag = "v1.3.0".into();
+        unreadable.commit = newer.to_string();
+        unreadable.tree_hash = tree_hash.clone();
+        unreadable.taro = Some("99.0.0".into());
+        fixture.publish(&[fixture.describe("v1.2.0"), unreadable]);
+        assert!(fixture.sync(SyncOptions::default()));
+        let mut lock = fixture.lock();
+        let entry = &mut lock.package[0];
+        entry.revision = Some(newer.to_string());
+        entry.tree_hash = Some(tree_hash);
+        entry.tag = Some("v1.3.0".into());
+        entry.version = Some("1.3.0".into());
+        lockfile::write(&fixture.root.join("package.lock"), &lock).unwrap();
+
+        fixture.sync_fails_with(LOCKED, "written for Taro 99.0.0, newer than this Taro");
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        assert_eq!(fixture.locked_revision(), Some(fixture.revision.to_string()));
+    }
+
+    #[test]
+    fn path_dependencies_this_taro_cannot_build_are_errors() {
+        let fixture = git_fixture("taro-path", &dep_manifest(DEP, "1.2.0"));
+        let local = fixture.root.parent().unwrap().join("local");
+        write_manifest(
+            &local,
+            &dep_manifest_for_taro("github.com/example/local", "1.0.0", "99.0.0")
+                .replace("\"library\"", "\"plugin\""),
+        );
+        write_manifest(
+            &fixture.root,
+            &format!(
+                "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"github.com/example/local\" = {{ path = \"{}\" }}\n",
+                local.display()
+            ),
+        );
+        fixture.sync_fails_with(SyncOptions::default(), "newer than this Taro");
+    }
+
+    #[test]
+    fn fresh_resolution_ignores_and_keeps_the_lockfile() {
+        let fixture = git_fixture("taro-fresh", &dep_manifest(DEP, "1.2.0"));
+        let newer = fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        fixture.publish(&[fixture.describe("v1.2.0"), fixture.describe("v1.3.0")]);
+        // A lock on 1.2.0, which a normal build would keep.
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.publish(&[fixture.describe("v1.2.0"), fixture.describe("v1.3.0")]);
+        let lock_path = fixture.root.join("package.lock");
+        let before = std::fs::read_to_string(&lock_path).unwrap();
+
+        let index = crate::package::index::Index::refresh(&crate::package::index::url()).unwrap();
+        let Ok(graph) = super::resolve_fresh(fixture.root.clone(), index) else {
+            panic!("fresh resolution should succeed");
+        };
+        let selected: Vec<_> = graph
+            .graph
+            .node_weights()
+            .filter_map(|package| match &package.source {
+                super::ResolvedSource::Git { revision, .. } => Some(*revision),
+                super::ResolvedSource::Path { .. } => None,
+            })
+            .collect();
+        assert_eq!(selected, vec![newer], "fresh resolution ignores the lock");
+        assert_eq!(std::fs::read_to_string(&lock_path).unwrap(), before);
+    }
+
+    #[test]
+    fn publishing_resolves_the_tagged_release_from_scratch() {
+        use crate::command::publish::{Release, resolve_release};
+        let fixture = git_fixture("taro-publish-resolve", &dep_manifest(DEP, "1.2.0"));
+        fixture.publish(&[fixture.describe("v1.2.0")]);
+        let package = fixture.root.parent().unwrap().join("publisher");
+        std::fs::create_dir_all(&package).unwrap();
+        let repo = Repository::init(&package).unwrap();
+        // Published dependencies are fetched from the URL their name implies,
+        // so the release that resolves has none; the failing one fails in the
+        // index, before any fetch.
+        let release = |require: &str| {
+            let manifest = format!(
+                "{}{require}",
+                dep_manifest_for_taro("github.com/example/publisher", "1.0.0", "0.1.0")
+            );
+            let commit = commit_file(&repo, &package, &manifest);
+            Release {
+                version: semver::Version::new(1, 0, 0),
+                tag: "v1.0.0".into(),
+                commit,
+                tree_hash: String::new(),
+            }
+        };
+        // A lockfile in the checkout that names nothing real is never read.
+        std::fs::write(package.join("package.lock"), "not a lockfile").unwrap();
+        let index = || crate::package::index::Index::refresh(&crate::package::index::url()).unwrap();
+
+        resolve_release(&package, &release(""), index()).expect("resolves");
+        let unresolvable = format!("\n[require]\n\"{DEP}\" = \"^2\"\n");
+        let err = resolve_release(&package, &release(&unresolvable), index()).unwrap_err();
+        assert!(err.contains("does not resolve for a fresh consumer"), "{err}");
+        assert_eq!(std::fs::read_to_string(package.join("package.lock")).unwrap(), "not a lockfile");
+        let scratch = fixture.home.join("publish");
+        assert!(
+            std::fs::read_dir(&scratch).map_or(true, |mut entries| entries.next().is_none()),
+            "scratch directories are removed"
+        );
+    }
+
+    #[test]
+    fn the_running_taro_is_the_version_taro_reports() {
+        let cli = semver::Version::parse(env!("CARGO_PKG_VERSION")).unwrap();
+        assert_eq!(
+            super::toolchain::running(),
+            semver::Version::new(cli.major, cli.minor, cli.patch)
+        );
     }
 
     #[test]
