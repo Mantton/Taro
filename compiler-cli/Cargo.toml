@@ -18,6 +18,7 @@ rustc-hash = "2.1.1"
 semver = { version = "1.0.26", features = ["serde"] }
 sha2 = "0.10.8"
 toml = "0.8.20"
+toml_edit = "0.22.27"
 ecow = { version = "0.2.6", features = ["serde"] }
 blake3 = "1.8.2"
 internment = { version = "0.8.6", features = ["arena", "serde"] }

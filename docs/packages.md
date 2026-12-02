@@ -133,6 +133,40 @@ regenerated automatically, except under `--locked` or in CI, which ask for
   `false`, and `no` disable this behavior (case-insensitively). `--update-lock`
   explicitly permits refreshing the lockfile even in CI.
 
+### Dependency Commands
+
+`taro add`, `taro remove` and `taro update` edit `package.toml` and
+`package.lock` in the current directory together. Each resolves the result
+first and changes nothing when that fails, then prints what changed:
+
+```text
+$ taro update
+github.com/acme/http 1.6.0 -> 1.9.2
++ github.com/acme/io 0.3.1
+- github.com/acme/old 1.0.0
+```
+
+- `taro add <name>[@<requirement>]` adds a dependency. Without a requirement
+  it requires the newest release as `^<version>`; `@1.2` means `^1.2`. Quote
+  requirements the shell would read: `taro add 'github.com/acme/http@>=1.2'`.
+  - `--alias` sets the alias. Without it, the last segment of the name is used
+    when it is a valid alias; otherwise `-` and `.` become `_`, and an alias
+    that is still invalid, or already used, needs `--alias`.
+  - `--path <dir>` adds the package in that directory, named by its manifest.
+    `--git <url>` fetches from another URL, and `--tag`, `--branch` and
+    `--commit` select a revision instead of a release.
+  - A package that is already required is an error, unless `--force`
+    replaces its requirement.
+- `taro remove <name or alias>` removes a dependency, and the lock entries
+  nothing needs anymore.
+- `taro update` resolves every dependency again, as `--update-lock` does.
+  `taro update <name or alias>...` resolves only those packages again; every
+  other locked selection that still satisfies its requests stays.
+
+They refuse only an explicit `--locked`; `CI` does not stop them. A command
+holds a lock on the project while it works, and builds never read the two
+files halfway through one.
+
 ### The Package Index
 
 The package index lists published releases of public `github.com` packages:

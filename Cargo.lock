@@ -212,6 +212,7 @@ dependencies = [
  "sha2",
  "taro-package",
  "toml",
+ "toml_edit",
 ]
 
 [[package]]

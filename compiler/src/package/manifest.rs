@@ -302,7 +302,7 @@ impl Manifest {
 
 /// A `git` URL may name a user but never carries a secret: a password,
 /// token or query would be printed in messages and stored in the lockfile.
-fn check_transport(url: &str) -> Result<(), String> {
+pub fn check_transport(url: &str) -> Result<(), String> {
     // Local paths and `user@host:path` are not URLs: `?` and `#` are ordinary
     // characters there.
     let Some((scheme, rest)) = url.split_once("://") else {

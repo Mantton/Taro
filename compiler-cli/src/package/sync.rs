@@ -20,7 +20,10 @@ use compiler::{
 use ecow::EcoString;
 use petgraph::algo::toposort;
 use rustc_hash::{FxHashMap, FxHashSet};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::BTreeMap,
+    path::{Path, PathBuf},
+};
 
 /// Serializes syncs that share a package cache: Git fetches in the package
 /// store, and installs of package sources.
@@ -33,26 +36,42 @@ pub fn lock_package_cache() -> Result<std::fs::File, String> {
     let home = cache_home()?;
     std::fs::create_dir_all(&home)
         .map_err(|e| format!("failed to create package cache '{}': {}", home.display(), e))?;
-    let path = home.join(CACHE_LOCK_FILE);
+    lock_file(&home.join(CACHE_LOCK_FILE), "package cache")
+}
+
+/// Serializes changes to a project's manifest and lockfile, under its
+/// `target` directory.
+const PROJECT_LOCK_FILE: &str = "project.lock";
+
+/// Takes the lock on the project at `root`, which dependency commands hold
+/// while they edit its manifest and lockfile, and builds while they rewrite
+/// its lockfile. Whenever both are needed, it is taken before the package
+/// cache lock.
+pub fn lock_project(root: &Path) -> Result<std::fs::File, String> {
+    let target = root.join("target");
+    std::fs::create_dir_all(&target)
+        .map_err(|e| format!("failed to create '{}': {}", target.display(), e))?;
+    lock_file(&target.join(PROJECT_LOCK_FILE), "project")
+}
+
+/// Takes an exclusive lock on the file at `path`, waiting for its holder,
+/// until the returned file is dropped. `what` names it in messages.
+fn lock_file(path: &Path, what: &str) -> Result<std::fs::File, String> {
     let file = std::fs::OpenOptions::new()
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)
-        .map_err(|e| format!("failed to open package cache lock '{}': {}", path.display(), e))?;
+        .open(path)
+        .map_err(|e| format!("failed to open {what} lock '{}': {}", path.display(), e))?;
     match file.try_lock() {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            eprintln!("Waiting for the package cache lock at '{}'", path.display());
+            eprintln!("Waiting for the {what} lock at '{}'", path.display());
             file.lock()
-                .map_err(|e| format!("failed to lock package cache '{}': {}", path.display(), e))?;
+                .map_err(|e| format!("failed to lock {what} '{}': {}", path.display(), e))?;
         }
         Err(std::fs::TryLockError::Error(e)) => {
-            return Err(format!(
-                "failed to lock package cache '{}': {}",
-                path.display(),
-                e
-            ));
+            return Err(format!("failed to lock {what} '{}': {}", path.display(), e));
         }
     }
     Ok(file)
@@ -85,125 +104,52 @@ pub fn sync_dependencies(
     root: PathBuf,
     options: SyncOptions,
 ) -> Result<ValidatedDependencyGraph, ReportedError> {
-    sync(root, options, true, None)
-}
-
-/// Resolves the package at `root` from scratch, as a fresh consumer would,
-/// without reading or writing its lockfile, against `index` as it stands.
-pub fn resolve_fresh(
-    root: PathBuf,
-    index: index::Index,
-) -> Result<ValidatedDependencyGraph, ReportedError> {
-    let options = SyncOptions {
-        update_lock: true,
-        ..SyncOptions::default()
-    };
-    sync(root, options, false, Some(index))
-}
-
-fn sync(
-    root: PathBuf,
-    options: SyncOptions,
-    use_lock: bool,
-    index: Option<index::Index>,
-) -> Result<ValidatedDependencyGraph, ReportedError> {
-    let root = std::fs::canonicalize(&root).map_err(|e| {
-        eprintln!(
-            "error: failed to canonicalize root path '{}': {}",
-            root.display(),
-            e
-        );
-        ReportedError
-    })?;
-
+    let root = canonical_root(&root)?;
     let lock_path = root.join(LOCK_FILE);
-    let loaded = if use_lock {
-        lockfile::load(&lock_path)
-    } else {
-        Ok(None)
-    };
-    let existing_lock = match loaded {
-        Ok(lock) => lock,
-        Err(LoadError::Outdated(version)) if !options.strict_mode() => {
+    // Held while reading both files, so they are never read between a
+    // dependency command's two renames, and again from deciding to rewrite
+    // the lockfile or report drift until done. It is released while
+    // resolving, so builds that agree with the lockfile never wait for one
+    // another.
+    let mut project_lock = None;
+    loop {
+        let snapshot = {
+            let _reading = match project_lock {
+                Some(_) => None,
+                None => Some(lock_project(&root).map_err(fail)?),
+            };
+            read_snapshot(&root).map_err(fail)?
+        };
+        let existing = load_lock(&lock_path, snapshot.lock.as_deref(), options)?;
+        if existing.is_none() && options.strict_mode() {
             eprintln!(
-                "warning: regenerating lockfile '{}' (version {} is no longer supported)",
-                lock_path.display(),
-                version
-            );
-            None
-        }
-        Err(error @ LoadError::Outdated(_)) => {
-            eprintln!(
-                "error: lockfile '{}': {}; run with --update-lock to regenerate it",
-                lock_path.display(),
-                error
+                "error: lockfile '{}' is required in strict mode; run without --locked (or with --update-lock) to create it",
+                lock_path.display()
             );
             return Err(ReportedError);
         }
-        Err(error) => {
-            eprintln!("error: {}", error);
-            return Err(ReportedError);
+
+        let (graph, desired) = resolve(&root, &snapshot.manifest, existing.clone(), options, None)?;
+        let lock_changed = existing
+            .as_ref()
+            .is_none_or(|current| !lockfile::equivalent(current, &desired));
+        if !lock_changed {
+            return Ok(graph);
         }
-    };
+        // A dependency command may have replaced both files since they were
+        // read: under the project lock, resolve again unless they still hold
+        // what this resolution read.
+        if project_lock.is_none() {
+            project_lock = Some(lock_project(&root).map_err(fail)?);
+            if read_snapshot(&root).map_err(fail)? != snapshot {
+                continue;
+            }
+        }
 
-    if options.strict_mode() && existing_lock.is_none() {
-        eprintln!(
-            "error: lockfile '{}' is required in strict mode; run without --locked (or with --update-lock) to create it",
-            lock_path.display()
-        );
-        return Err(ReportedError);
-    }
-
-    let arena = Arenas {
-        unresolved: Default::default(),
-        resolved: Default::default(),
-    };
-
-    let mut actor = Actor {
-        arenas: &arena,
-        options,
-        lockfile: existing_lock.clone(),
-        root_package: None,
-        edges: Default::default(),
-        group_requests: Default::default(),
-        materialized: Default::default(),
-        package_manifests: Default::default(),
-        package_dependencies: Default::default(),
-        resolved_package_dependencies: Default::default(),
-        transports: Default::default(),
-        remote_refs: Default::default(),
-        verified_installs: Default::default(),
-        index,
-        installed_tree_hashes: Default::default(),
-        warnings: Default::default(),
-        cache_lock: None,
-        unlocked: Default::default(),
-        taro_notes: Default::default(),
-    };
-
-    let graph = actor.sync(root)?;
-    actor.keep_final_taro_notes();
-    actor.emit_warnings();
-    if !use_lock {
-        return Ok(graph);
-    }
-
-    let desired_lock = actor.build_lockfile().map_err(|e| {
-        eprintln!("error: failed to build lockfile: {}", e);
-        ReportedError
-    })?;
-
-    let lock_changed = if let Some(current) = &existing_lock {
-        !lockfile::equivalent(current, &desired_lock)
-    } else {
-        true
-    };
-
-    if lock_changed {
         if options.strict_mode() {
-            let changes = existing_lock
+            let changes = existing
                 .as_ref()
-                .map(|current| drift_edges(current, &desired_lock))
+                .map(|current| drift_edges(current, &desired))
                 .unwrap_or_default();
             let changes = if changes.is_empty() {
                 String::new()
@@ -223,24 +169,222 @@ fn sync(
             return Err(ReportedError);
         }
 
-        lockfile::write(&lock_path, &desired_lock).map_err(|e| {
-            eprintln!("error: {}", e);
-            ReportedError
-        })?;
-
+        lockfile::write(&lock_path, &desired).map_err(fail)?;
         eprintln!(
             "warning: updated dependency lockfile at '{}'",
             lock_path.display()
         );
+        return Ok(graph);
     }
+}
 
-    Ok(graph)
+/// Resolves the package at `root` from scratch, as a fresh consumer would,
+/// without reading or writing its lockfile, against `index` as it stands.
+pub fn resolve_fresh(
+    root: PathBuf,
+    index: index::Index,
+) -> Result<ValidatedDependencyGraph, ReportedError> {
+    let options = SyncOptions {
+        update_lock: true,
+        ..SyncOptions::default()
+    };
+    let root = canonical_root(&root)?;
+    let snapshot = read_snapshot(&root).map_err(fail)?;
+    resolve(&root, &snapshot.manifest, None, options, Some(index)).map(|(graph, _)| graph)
+}
+
+/// What a dependency command drops from the lockfile before resolving.
+pub enum Update {
+    Nothing,
+    /// Every entry, as `--update-lock` does.
+    All,
+    /// These packages' entries and every edge into them.
+    Packages(FxHashSet<String>),
+}
+
+/// Resolves `manifest`, the root manifest a dependency command proposes for
+/// the project at `root`, against its lockfile after `update`. The command
+/// holds the project lock and writes nothing when this fails. Returns the
+/// lockfile as it was, and the one to write.
+pub fn resolve_proposal(
+    root: &Path,
+    manifest: &str,
+    update: Update,
+) -> Result<(Option<LockFile>, LockFile), ReportedError> {
+    let lock_path = root.join(LOCK_FILE);
+    // Dependency commands always may change the lockfile, in CI too.
+    let options = SyncOptions {
+        update_lock: matches!(update, Update::All),
+        ..SyncOptions::default()
+    };
+    let text = read_lock_text(&lock_path).map_err(fail)?;
+    let old = load_lock(&lock_path, text.as_deref(), options)?;
+    let mut lock = old.clone();
+    let unlocked = match (&update, &mut lock) {
+        (Update::Packages(names), Some(lock)) => unlock_packages(lock, names),
+        _ => FxHashSet::default(),
+    };
+    let (_, new) = resolve_with(root, manifest, lock, options, None, unlocked)?;
+    Ok((old, new))
+}
+
+/// Removes every edge into the packages named `names` from `lock`, and
+/// returns their nodes, which resolution then treats as unlocked: they
+/// neither hold lines nor win the locked-revision preference. Their own
+/// edges stay, so a node selected again replays its dependencies.
+fn unlock_packages(lock: &mut LockFile, names: &FxHashSet<String>) -> FxHashSet<String> {
+    let nodes: FxHashSet<String> = lock
+        .package
+        .iter()
+        .filter(|entry| names.contains(&entry.name))
+        .map(|entry| entry.node.clone())
+        .collect();
+    lock.root.deps.retain(|_, edge| !nodes.contains(&edge.node));
+    for entry in &mut lock.package {
+        entry.deps.retain(|_, edge| !nodes.contains(&edge.node));
+    }
+    nodes
+}
+
+/// The newest release of `name` from `url` that resolution could select: a
+/// buildable, non-yanked index line or an unambiguous SemVer tag, preferring
+/// stable releases to pre-releases.
+pub fn newest_release(name: &str, url: &str) -> Result<Option<semver::Version>, String> {
+    let arena = Arenas {
+        unresolved: Default::default(),
+        resolved: Default::default(),
+    };
+    let mut actor = Actor::new(&arena, SyncOptions::default(), None, None, None);
+    // Listing a Git remote opens (or creates) the package store.
+    actor.lock_cache()?;
+    let releases = actor.releases(&PackageIdentifier(name.into()), url)?;
+    actor.emit_warnings();
+    Ok(releases
+        .candidates
+        .iter()
+        .filter(|release| release.ambiguous.is_none())
+        .map(|release| &release.candidate.version)
+        .max_by_key(|version| (version.pre.is_empty(), *version))
+        .cloned())
+}
+
+fn fail(message: String) -> ReportedError {
+    eprintln!("error: {message}");
+    ReportedError
+}
+
+fn canonical_root(root: &Path) -> Result<PathBuf, ReportedError> {
+    std::fs::canonicalize(root).map_err(|e| {
+        eprintln!(
+            "error: failed to canonicalize root path '{}': {}",
+            root.display(),
+            e
+        );
+        ReportedError
+    })
+}
+
+/// The root manifest and lockfile as a resolution read them.
+#[derive(PartialEq)]
+struct Snapshot {
+    manifest: String,
+    lock: Option<String>,
+}
+
+fn read_snapshot(root: &Path) -> Result<Snapshot, String> {
+    let path = root.join(MANIFEST_FILE);
+    let manifest = DiskSources
+        .read_text(&path)
+        .map_err(|e| format!("failed to read manifest file {:?}, {}", path, e))?
+        .text()
+        .to_string();
+    let lock = read_lock_text(&root.join(LOCK_FILE))?;
+    Ok(Snapshot { manifest, lock })
+}
+
+fn read_lock_text(path: &Path) -> Result<Option<String>, String> {
+    lockfile::read_text(path)
+}
+
+/// Parses the lockfile text read from `path`. One from an older taro is
+/// regenerated, except in strict mode.
+fn load_lock(
+    path: &Path,
+    text: Option<&str>,
+    options: SyncOptions,
+) -> Result<Option<LockFile>, ReportedError> {
+    let Some(text) = text else {
+        return Ok(None);
+    };
+    match lockfile::parse(path, text) {
+        Ok(lock) => Ok(Some(lock)),
+        Err(LoadError::Outdated(version)) if !options.strict_mode() => {
+            eprintln!(
+                "warning: regenerating lockfile '{}' (version {} is no longer supported)",
+                path.display(),
+                version
+            );
+            Ok(None)
+        }
+        Err(error @ LoadError::Outdated(_)) => {
+            eprintln!(
+                "error: lockfile '{}': {}; run with --update-lock to regenerate it",
+                path.display(),
+                error
+            );
+            Err(ReportedError)
+        }
+        Err(error) => {
+            eprintln!("error: {}", error);
+            Err(ReportedError)
+        }
+    }
+}
+
+/// Resolves the package at `root`, whose manifest reads `manifest`, against
+/// `lock`, returning the graph and the lockfile recording it. The package
+/// cache lock, if taken, is released on return.
+fn resolve(
+    root: &Path,
+    manifest: &str,
+    lock: Option<LockFile>,
+    options: SyncOptions,
+    index: Option<index::Index>,
+) -> Result<(ValidatedDependencyGraph, LockFile), ReportedError> {
+    resolve_with(root, manifest, lock, options, index, FxHashSet::default())
+}
+
+/// [`resolve`], ignoring the lock entries of the nodes in `unlocked`.
+fn resolve_with(
+    root: &Path,
+    manifest: &str,
+    lock: Option<LockFile>,
+    options: SyncOptions,
+    index: Option<index::Index>,
+    unlocked: FxHashSet<String>,
+) -> Result<(ValidatedDependencyGraph, LockFile), ReportedError> {
+    let arena = Arenas {
+        unresolved: Default::default(),
+        resolved: Default::default(),
+    };
+    let mut actor = Actor::new(&arena, options, lock, index, Some(manifest.to_string()));
+    actor.unlocked = unlocked;
+    let graph = actor.sync(root.to_path_buf())?;
+    actor.keep_final_taro_notes();
+    actor.emit_warnings();
+    let lock = actor.build_lockfile().map_err(|e| {
+        eprintln!("error: failed to build lockfile: {}", e);
+        ReportedError
+    })?;
+    Ok((graph, lock))
 }
 
 struct Actor<'arena> {
     arenas: &'arena Arenas,
     options: SyncOptions,
     lockfile: Option<LockFile>,
+    /// The root manifest's text, as the caller read (or proposes) it.
+    root_manifest: Option<String>,
     root_package: Option<RPkg<'arena>>,
 
     /// Each parent's selections by alias, once resolution settles.
@@ -434,7 +578,7 @@ fn state_key(edges: &Edges<'_>) -> Vec<(String, String, String)> {
 
 /// The dependency edges that differ between `old` and `new`, naming each
 /// parent and target with its version, for drift messages.
-fn drift_edges(old: &LockFile, new: &LockFile) -> Vec<String> {
+pub(crate) fn drift_edges(old: &LockFile, new: &LockFile) -> Vec<String> {
     fn label(lock: &LockFile, node: &str) -> String {
         lock.package
             .iter()
@@ -591,6 +735,37 @@ impl<'a> Actor<'a> {
 }
 
 impl<'a> Actor<'a> {
+    fn new(
+        arenas: &'a Arenas,
+        options: SyncOptions,
+        lockfile: Option<LockFile>,
+        index: Option<index::Index>,
+        root_manifest: Option<String>,
+    ) -> Self {
+        Actor {
+            arenas,
+            options,
+            lockfile,
+            root_manifest,
+            root_package: None,
+            edges: Default::default(),
+            group_requests: Default::default(),
+            materialized: Default::default(),
+            package_manifests: Default::default(),
+            package_dependencies: Default::default(),
+            resolved_package_dependencies: Default::default(),
+            transports: Default::default(),
+            remote_refs: Default::default(),
+            verified_installs: Default::default(),
+            index,
+            installed_tree_hashes: Default::default(),
+            warnings: Default::default(),
+            cache_lock: None,
+            unlocked: Default::default(),
+            taro_notes: Default::default(),
+        }
+    }
+
     fn sync(&mut self, root: PathBuf) -> CompileResult<ValidatedDependencyGraph> {
         let root_package = self.load_root_package(root)?;
         self.resolve_package_selections(root_package)?;
@@ -639,7 +814,16 @@ fn read_manifest(root: &std::path::Path, package: Option<&str>) -> Result<Manife
     let source = DiskSources
         .read_text(&path)
         .map_err(|e| format!("failed to read manifest file {:?}, {}", path, e))?;
-    let text = source.text();
+    parse_manifest(root, source.text(), package)
+}
+
+/// [`read_manifest`] for the manifest text `text` of the package at `root`.
+fn parse_manifest(
+    root: &std::path::Path,
+    text: &str,
+    package: Option<&str>,
+) -> Result<Manifest, String> {
+    let path = root.join(MANIFEST_FILE);
     let declared = read_declared(text)
         .map_err(|e| format!("failed to parse manifest file {:?}, {}", path, e))?;
     let name = package
@@ -653,7 +837,11 @@ fn read_manifest(root: &std::path::Path, package: Option<&str>) -> Result<Manife
 
 impl<'a> Actor<'a> {
     fn load_root_package(&mut self, root_path: PathBuf) -> CompileResult<RPkg<'a>> {
-        let root_manifest = read_manifest(&root_path, None).map_err(|e| {
+        let root_manifest = match &self.root_manifest {
+            Some(text) => parse_manifest(&root_path, text, None),
+            None => read_manifest(&root_path, None),
+        };
+        let root_manifest = root_manifest.map_err(|e| {
             report("error", &e);
             ReportedError
         })?;
@@ -4337,5 +4525,322 @@ mod tests {
             .find(|entry| entry.name == DEP)
             .expect("dep");
         assert_eq!(dep.revision, locked);
+    }
+
+    fn read(path: &Path) -> String {
+        std::fs::read_to_string(path).expect("read")
+    }
+
+    fn files(fixture: &GitFixture) -> (String, String) {
+        (
+            read(&fixture.root.join("package.toml")),
+            read(&fixture.root.join("package.lock")),
+        )
+    }
+
+    fn adding(fixture: &GitFixture, spec: &str) -> crate::package::deps::Addition {
+        crate::package::deps::Addition {
+            spec: Some(spec.into()),
+            git: Some(fixture.upstream.display().to_string()),
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn added_dependencies_require_their_newest_release() {
+        let fixture = git_fixture("add-newest", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        write_manifest(
+            &fixture.root,
+            "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n",
+        );
+        let printed = crate::package::deps::add(&fixture.root, &adding(&fixture, DEP))
+            .ok()
+            .expect("add");
+        assert_eq!(
+            printed,
+            [format!("Added {DEP} (^1.3.0)"), format!("+ {DEP} 1.3.0")]
+        );
+        assert!(
+            read(&fixture.root.join("package.toml")).contains("version = \"^1.3.0\""),
+            "{}",
+            read(&fixture.root.join("package.toml"))
+        );
+        assert!(fixture.sync(LOCKED), "the manifest and lock agree");
+    }
+
+    #[test]
+    fn failed_additions_change_nothing() {
+        let fixture = git_fixture("add-fails", &dep_manifest(DEP, "1.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        let before = files(&fixture);
+        // The upstream is DEP, not `other`, so the proposal fails to resolve.
+        let result = crate::package::deps::add(
+            &fixture.root,
+            &adding(&fixture, "github.com/example/other@^1"),
+        );
+        assert!(result.is_err());
+        assert_eq!(files(&fixture), before);
+        let staged: Vec<_> = std::fs::read_dir(&fixture.root)
+            .expect("root")
+            .filter_map(|entry| entry.ok())
+            .filter(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+            .collect();
+        assert!(staged.is_empty(), "{staged:?}");
+    }
+
+    #[test]
+    fn removed_dependencies_take_their_lock_entries_with_them() {
+        let fixture = git_fixture("remove", &dep_manifest(DEP, "1.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        let printed = crate::package::deps::remove(&fixture.root, "dep")
+            .ok()
+            .expect("remove");
+        assert_eq!(
+            printed,
+            [format!("Removed {DEP}"), format!("- {DEP} 1.2.0")]
+        );
+        assert!(fixture.lock().package.is_empty());
+        assert!(!read(&fixture.root.join("package.toml")).contains(DEP));
+        assert!(fixture.sync(LOCKED));
+        assert!(crate::package::deps::remove(&fixture.root, "dep").is_err());
+    }
+
+    #[test]
+    fn updates_move_only_the_named_packages() {
+        let fixture = git_fixture("update", &dep_manifest(DEP, "1.2.0"));
+        const TWO: &str = "github.com/example/two";
+        let two = upstream_with(&fixture, "two", &dep_manifest(TWO, "1.0.0"), "v1.0.0");
+        fixture.require(
+            "version = \"^1.2\"",
+            &format!(
+                "\"{TWO}\" = {{ version = \"^1\", git = \"{}\" }}\n",
+                two.display()
+            ),
+        );
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        let repo = Repository::open(&two).expect("two");
+        let revision = commit_file(&repo, &two, &dep_manifest(TWO, "1.1.0"));
+        tag(&repo, "v1.1.0", revision);
+        assert!(fixture.sync(SyncOptions::default()));
+        let version = |name: &str| {
+            fixture
+                .lock()
+                .package
+                .into_iter()
+                .find(|entry| entry.name == name)
+                .and_then(|entry| entry.version)
+        };
+        assert_eq!(
+            version(DEP).as_deref(),
+            Some("1.2.0"),
+            "builds keep the lock"
+        );
+
+        let printed = crate::package::deps::update(&fixture.root, &["dep".into()])
+            .ok()
+            .expect("update");
+        assert_eq!(printed, [format!("{DEP} 1.2.0 -> 1.3.0")]);
+        assert_eq!(version(TWO).as_deref(), Some("1.0.0"));
+
+        let printed = crate::package::deps::update(&fixture.root, &[])
+            .ok()
+            .expect("update all");
+        assert_eq!(printed, [format!("{TWO} 1.0.0 -> 1.1.0")]);
+        assert!(
+            crate::package::deps::update(&fixture.root, &[])
+                .ok()
+                .expect("again")
+                .is_empty(),
+            "nothing left to update"
+        );
+        assert!(
+            crate::package::deps::update(&fixture.root, &["github.com/example/nope".into()])
+                .is_err()
+        );
+        assert!(fixture.sync(LOCKED));
+    }
+
+    /// Holds the project lock while a build of `fixture` starts, replaces
+    /// both files with `files` as a dependency command would, then releases
+    /// it. Returns whether the build succeeded.
+    fn build_behind_a_command(
+        fixture: &GitFixture,
+        options: SyncOptions,
+        files: &(String, String),
+    ) -> bool {
+        let holder = super::lock_project(&fixture.root).expect("project lock");
+        let root = fixture.root.clone();
+        let build = std::thread::spawn(move || super::sync_dependencies(root, options).is_ok());
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(!build.is_finished(), "the build waits for the project lock");
+        std::fs::write(fixture.root.join("package.toml"), &files.0).expect("manifest");
+        std::fs::write(fixture.root.join("package.lock"), &files.1).expect("lock");
+        drop(holder);
+        build.join().expect("build thread")
+    }
+
+    #[test]
+    fn builds_read_the_files_a_dependency_command_leaves() {
+        // A command is changing the root from `^1.3` to `=1.2.0`. Read
+        // before it finishes, a locked build would see a request its lock
+        // does not record, and a plain one would lock the old request.
+        let fixture = git_fixture("project-lock", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        fixture.require("version = \"=1.2.0\"", "");
+        assert!(fixture.sync(SyncOptions::default()));
+        let after = files(&fixture);
+        for options in [LOCKED, SyncOptions::default()] {
+            fixture.require("version = \"^1.3\"", "");
+            assert!(build_behind_a_command(&fixture, options, &after));
+            assert_eq!(files(&fixture), after, "the build keeps the command's lock");
+        }
+    }
+
+    #[test]
+    fn targeted_updates_keep_the_packages_own_dependencies() {
+        // `a` follows DEP's branch `two`. Updating `a` alone selects the same
+        // `a` again, whose locked edge to DEP must still replay rather than
+        // follow the branch to its new head.
+        let fixture = git_fixture("update-keeps-edges", &dep_manifest(DEP, "1.2.0"));
+        let locked = branch_with(&fixture, "two", &dep_manifest(DEP, "2.0.0"));
+        let a = path_library(&fixture, "a", "{ branch = \"two\" }");
+        fixture.require("version = \"^1.2\"", &a);
+        assert!(fixture.sync(SyncOptions::default()));
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        repo.set_head("refs/heads/two").expect("checkout two");
+        repo.checkout_head(Some(git2::build::CheckoutBuilder::new().force()))
+            .expect("checkout");
+        commit_file(&repo, &fixture.upstream, &dep_manifest(DEP, "2.1.0"));
+        let revisions = |fixture: &GitFixture| {
+            let mut revisions: Vec<_> = fixture
+                .lock()
+                .package
+                .into_iter()
+                .filter_map(|entry| entry.revision)
+                .collect();
+            revisions.sort();
+            revisions
+        };
+        let before = revisions(&fixture);
+        assert!(before.contains(&locked.to_string()));
+        let printed = crate::package::deps::update(&fixture.root, &["a".into()])
+            .ok()
+            .expect("update");
+        assert!(printed.is_empty(), "{printed:?}");
+        assert_eq!(revisions(&fixture), before);
+    }
+
+    #[test]
+    fn newly_required_packages_can_be_updated_before_they_are_locked() {
+        let fixture = git_fixture("update-new", &dep_manifest(DEP, "1.2.0"));
+        write_manifest(
+            &fixture.root,
+            "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n",
+        );
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.require("version = \"^1.2\"", "");
+        let printed = crate::package::deps::update(&fixture.root, &["dep".into()])
+            .ok()
+            .expect("update");
+        assert_eq!(printed, [format!("+ {DEP} 1.2.0")]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn commands_write_through_symlinks_and_keep_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = git_fixture("deps-symlink", &dep_manifest(DEP, "1.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        let manifest = fixture.root.join("package.toml");
+        let kept = fixture.root.parent().unwrap().join("kept.toml");
+        std::fs::rename(&manifest, &kept).expect("move manifest");
+        std::os::unix::fs::symlink(&kept, &manifest).expect("link");
+        let lock = fixture.root.join("package.lock");
+        std::fs::set_permissions(&lock, std::fs::Permissions::from_mode(0o600)).expect("mode");
+        std::fs::write(fixture.root.join(".package.toml.1.tmp"), "stale").expect("stale");
+        std::fs::write(fixture.root.join(".package.toml.backup.tmp"), "mine").expect("backup");
+
+        crate::package::deps::remove(&fixture.root, "dep")
+            .ok()
+            .expect("remove");
+        assert!(
+            std::fs::symlink_metadata(&manifest)
+                .expect("link")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(!read(&kept).contains(DEP), "the link's target is edited");
+        assert_eq!(
+            std::fs::metadata(&lock).expect("lock").permissions().mode() & 0o777,
+            0o600
+        );
+        assert!(
+            !fixture.root.join(".package.toml.1.tmp").exists(),
+            "files staged by a command that died are removed"
+        );
+        assert!(
+            fixture.root.join(".package.toml.backup.tmp").exists(),
+            "other files are left alone"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_lockfile_is_created_through_its_link() {
+        let fixture = git_fixture("deps-dangling", &dep_manifest(DEP, "1.2.0"));
+        let locks = fixture.root.join("locks");
+        std::fs::create_dir_all(&locks).expect("locks");
+        let lock = fixture.root.join("package.lock");
+        std::os::unix::fs::symlink("locks/app.lock", &lock).expect("link");
+        crate::package::deps::update(&fixture.root, &[])
+            .ok()
+            .expect("update");
+        assert!(
+            std::fs::symlink_metadata(&lock)
+                .expect("link")
+                .file_type()
+                .is_symlink()
+        );
+        assert!(read(&locks.join("app.lock")).contains(DEP));
+    }
+
+    #[test]
+    fn updates_of_packages_nothing_requires_fail_without_a_lock() {
+        let fixture = git_fixture("update-typo", &dep_manifest(DEP, "1.2.0"));
+        assert!(
+            crate::package::deps::update(&fixture.root, &["github.com/example/typo".into()])
+                .is_err()
+        );
+        assert!(
+            !fixture.root.join("package.lock").exists(),
+            "nothing is written"
+        );
+    }
+
+    #[test]
+    fn release_discovery_waits_for_the_package_cache_lock() {
+        let fixture = git_fixture("newest-cache-lock", &dep_manifest(DEP, "1.2.0"));
+        std::fs::create_dir_all(&fixture.home).expect("cache home");
+        let holder = std::fs::File::create(fixture.home.join("package-cache.lock"))
+            .expect("cache lock file");
+        holder.lock().expect("hold the cache lock");
+        let url = fixture.upstream.display().to_string();
+        let newest = std::thread::spawn(move || {
+            super::newest_release("example.com/example/dep", &url)
+                .ok()
+                .flatten()
+        });
+        std::thread::sleep(std::time::Duration::from_millis(300));
+        assert!(
+            !newest.is_finished(),
+            "listing releases waits for the cache lock"
+        );
+        drop(holder);
+        assert_eq!(
+            newest.join().expect("thread"),
+            Some(semver::Version::new(1, 2, 0))
+        );
     }
 }

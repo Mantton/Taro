@@ -105,17 +105,33 @@ impl std::fmt::Display for LoadError {
 }
 
 pub fn load(path: &Path) -> Result<Option<LockFile>, LoadError> {
-    if !path.exists() {
-        return Ok(None);
+    match read_text(path).map_err(LoadError::Invalid)? {
+        Some(text) => parse(path, &text).map(Some),
+        None => Ok(None),
     }
+}
 
+/// The text of the lockfile at `path`, or `None` when there is none. Anything
+/// but a regular file is an error: reading a FIFO could wait forever.
+pub fn read_text(path: &Path) -> Result<Option<String>, String> {
+    let fail =
+        |e: &dyn std::fmt::Display| format!("failed to read lockfile '{}': {}", path.display(), e);
+    match std::fs::metadata(path) {
+        Ok(metadata) if !metadata.is_file() => Err(fail(&"not a regular file")),
+        Ok(_) => std::fs::read_to_string(path)
+            .map(Some)
+            .map_err(|e| fail(&e)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(fail(&e)),
+    }
+}
+
+/// Parses the text of the lockfile at `path`, which names it in errors.
+pub fn parse(path: &Path, text: &str) -> Result<LockFile, LoadError> {
     let invalid = |e: &dyn std::fmt::Display| {
         LoadError::Invalid(format!("failed to parse lockfile '{}': {}", path.display(), e))
     };
-    let text = std::fs::read_to_string(path).map_err(|e| {
-        LoadError::Invalid(format!("failed to read lockfile '{}': {}", path.display(), e))
-    })?;
-    let value = toml::from_str::<toml::Value>(&text).map_err(|e| invalid(&e))?;
+    let value = toml::from_str::<toml::Value>(text).map_err(|e| invalid(&e))?;
     let version = value
         .get("version")
         .and_then(toml::Value::as_integer)
@@ -132,15 +148,97 @@ pub fn load(path: &Path) -> Result<Option<LockFile>, LoadError> {
 
     let lock = value.try_into::<LockFile>().map_err(|e| invalid(&e))?;
 
-    Ok(Some(lock.normalized()))
+    Ok(lock.normalized())
 }
 
+/// The text of `lock` as the lockfile at `path` holds it.
+pub fn encode(path: &Path, lock: &LockFile) -> Result<String, String> {
+    toml::to_string_pretty(&lock.clone().normalized())
+        .map_err(|e| format!("failed to encode lockfile '{}': {}", path.display(), e))
+}
+
+/// Replaces the lockfile at `path` whole, so a concurrent reader sees either
+/// the old lock or the new one.
 pub fn write(path: &Path, lock: &LockFile) -> Result<(), String> {
-    let normalized = lock.clone().normalized();
-    let text = toml::to_string_pretty(&normalized)
-        .map_err(|e| format!("failed to encode lockfile '{}': {}", path.display(), e))?;
-    std::fs::write(path, text)
-        .map_err(|e| format!("failed to write lockfile '{}': {}", path.display(), e))
+    let target = replaced_file(path);
+    let staged = stage(&target, &encode(path, lock)?)?;
+    std::fs::rename(&staged, &target).map_err(|e| {
+        let _ = std::fs::remove_file(&staged);
+        format!("failed to write lockfile '{}': {}", path.display(), e)
+    })
+}
+
+/// The file that replacing `path` replaces: a symlink's target, so the link
+/// stays in place.
+pub fn replaced_file(path: &Path) -> std::path::PathBuf {
+    let mut path = path.to_path_buf();
+    // A link whose target does not exist yet is followed too, so the first
+    // write creates the target. The bound stops symlink loops.
+    for _ in 0..40 {
+        if let Ok(canonical) = std::fs::canonicalize(&path) {
+            return canonical;
+        }
+        match std::fs::read_link(&path) {
+            Ok(target) => {
+                path = match path.parent() {
+                    Some(parent) => parent.join(target),
+                    None => target,
+                };
+            }
+            Err(_) => return path,
+        }
+    }
+    path
+}
+
+/// Writes `text` to a new sibling of `path`, with `path`'s permissions, to be
+/// renamed over it.
+pub fn stage(path: &Path, text: &str) -> Result<std::path::PathBuf, String> {
+    // Built from the name's bytes: a lossy spelling could give two files
+    // the same staging name.
+    let mut name = std::ffi::OsString::from(".");
+    name.push(path.file_name().unwrap_or_default());
+    name.push(format!(".{}.tmp", std::process::id()));
+    let staged = path.with_file_name(name);
+    let existing = std::fs::metadata(path).ok();
+    let written = create_private(&staged, existing.is_some()).and_then(|mut file| {
+        use std::io::Write;
+        // Given the destination's mode before any byte is written, so the
+        // contents are never readable more widely than the file they replace.
+        if let Some(existing) = &existing {
+            file.set_permissions(existing.permissions())?;
+        }
+        file.write_all(text.as_bytes())?;
+        file.sync_all()
+    });
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&staged);
+        format!("failed to write '{}': {}", staged.display(), e)
+    })?;
+    Ok(staged)
+}
+
+/// Creates `path`, which must not exist. When it replaces an existing file
+/// (`private`), it starts readable only by its owner until that file's mode
+/// is copied.
+fn create_private(path: &Path, private: bool) -> std::io::Result<std::fs::File> {
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    if private {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    #[cfg(not(unix))]
+    let _ = private;
+    match options.open(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Left by an earlier process with this ID that died.
+            std::fs::remove_file(path)?;
+            options.open(path)
+        }
+        result => result,
+    }
 }
 
 /// Whether two locks select the same packages. `generated_by` records which
