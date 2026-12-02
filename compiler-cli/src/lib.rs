@@ -47,6 +47,12 @@ pub enum CliCommand {
     New(NewArgs),
     /// Ask the package index to index this package's release.
     Publish(PublishArgs),
+    /// Add a dependency to package.toml and package.lock.
+    Add(AddArgs),
+    /// Remove a dependency, and the lock entries nothing needs anymore.
+    Remove(RemoveArgs),
+    /// Resolve dependencies again: all of them, or the named packages.
+    Update(UpdateArgs),
     #[command(hide = true)]
     RuntimeManifest(RuntimeManifestArgs),
     /// Package index tools, shared with the index's sync bot.
@@ -277,6 +283,56 @@ pub struct PublishArgs {
     /// pushing or deleting a `yank/<tag>` tag.
     #[arg(long)]
     pub sync: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct AddArgs {
+    /// The package as `<name>[@<requirement>]`, such as `github.com/acme/http@1.2`.
+    /// Without a requirement, the newest release is required as `^<version>`.
+    #[arg(required_unless_present = "path")]
+    pub package: Option<String>,
+    /// The name code uses for the package.
+    #[arg(long)]
+    pub alias: Option<String>,
+    /// Depend on the package in this directory, which names it.
+    #[arg(long, conflicts_with_all = ["git", "tag", "branch", "commit"])]
+    pub path: Option<PathBuf>,
+    /// Fetch the package from this Git URL instead of the one its name implies.
+    #[arg(long)]
+    pub git: Option<String>,
+    /// Select this tag.
+    #[arg(long, conflicts_with_all = ["branch", "commit"])]
+    pub tag: Option<String>,
+    /// Select this branch.
+    #[arg(long, conflicts_with = "commit")]
+    pub branch: Option<String>,
+    /// Select this commit (a full SHA).
+    #[arg(long)]
+    pub commit: Option<String>,
+    /// Replace an existing requirement of the package.
+    #[arg(long)]
+    pub force: bool,
+    /// Refuse to change the lockfile (dependency commands always change it).
+    #[arg(long)]
+    pub locked: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct RemoveArgs {
+    /// The dependency's package name or alias.
+    pub package: String,
+    /// Refuse to change the lockfile (dependency commands always change it).
+    #[arg(long)]
+    pub locked: bool,
+}
+
+#[derive(Args, Clone, Debug)]
+pub struct UpdateArgs {
+    /// Package names or aliases to resolve again; all packages when omitted.
+    pub packages: Vec<String>,
+    /// Refuse to change the lockfile (dependency commands always change it).
+    #[arg(long)]
+    pub locked: bool,
 }
 
 #[derive(Args, Clone, Debug)]

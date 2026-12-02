@@ -1,7 +1,6 @@
 # Package Versions and Dependency Commands
 
-Status: sections 1 (Taro versions) and 2 (multiple major versions), the alias rules and the
-`generated_by` fix are implemented; the rest is proposed. Extends `docs/design/package-index.md` (phase 4).
+Status: implemented. Extends `docs/design/package-index.md` (phase 4).
 
 This adds three things before 0.1.0: packages declare the Taro version they were written for, one
 project can hold several major versions of a package, and `taro add`, `taro remove` and `taro update`
@@ -197,7 +196,8 @@ starts resolving dependencies, using the same identifiers as the command line.
 ## 3. Dependency Commands
 
 Each command holds an exclusive lock on the project from reading the manifest until both files are
-replaced. Builds that rewrite `package.lock` take the same lock and re-read both files once they
+replaced. Builds hold the same lock while reading both files, so they never read them between a
+command's two renames, and take it again to rewrite `package.lock`, re-reading both files once they
 hold it. A build that would report lock drift first re-reads both files under the project lock, so a command
 finishing between the build's two reads is not mistaken for drift. Whenever both are needed, the project lock
 is taken before the package cache lock: a build

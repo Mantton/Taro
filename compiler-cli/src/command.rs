@@ -8,6 +8,7 @@ mod bench;
 mod build;
 mod check;
 mod compile_paths;
+mod deps;
 mod doctest;
 mod fix;
 mod fmt;
@@ -69,6 +70,9 @@ pub fn handle(arguments: Cli) -> CommandResult {
         CliCommand::Fmt(arguments) => return fmt::run(arguments),
         CliCommand::New(arguments) => new::run(arguments)?,
         CliCommand::Publish(arguments) => publish::run(arguments)?,
+        CliCommand::Add(arguments) => deps::add(arguments)?,
+        CliCommand::Remove(arguments) => deps::remove(arguments)?,
+        CliCommand::Update(arguments) => deps::update(arguments)?,
         CliCommand::Run(arguments) => return run::run(arguments),
         CliCommand::RuntimeManifest(arguments) => {
             match runtime_artifact::write_manifest(&arguments.archive, arguments.target.as_deref())

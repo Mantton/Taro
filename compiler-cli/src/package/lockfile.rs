@@ -1,6 +1,9 @@
+#[cfg(test)]
+pub use compiler::package::lockfile::load;
 pub use compiler::package::lockfile::{
-    LoadError, LockEdge, LockFile, LockPackage, LockSourceType, equivalent, load,
-    lock_relative_path, node_from_git, node_from_path, write,
+    LoadError, LockEdge, LockFile, LockPackage, LockSourceType, encode, equivalent,
+    lock_relative_path, node_from_git, node_from_path, parse, read_text, replaced_file, stage,
+    write,
 };
 
 use crate::package::manifest::{ResolvedPackage, ResolvedSource};
