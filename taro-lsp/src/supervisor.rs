@@ -69,6 +69,9 @@ pub struct Supervisor {
     reset: bool,
     failures: u32,
     restart_at: Instant,
+    /// Why analysis is unavailable, each reason shown to the user since it
+    /// last succeeded.
+    shown_unavailable: BTreeSet<String>,
 }
 
 struct Document {
@@ -85,6 +88,20 @@ struct Flight {
 }
 
 impl Supervisor {
+    /// Whether `reason` is new since analysis last succeeded, so the user
+    /// sees each reason once rather than on every edit.
+    pub fn first_unavailable(&mut self, reason: &str) -> bool {
+        self.shown_unavailable.insert(reason.to_owned())
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+
+    pub fn available(&mut self) {
+        self.shown_unavailable.clear();
+    }
+
     pub fn new(root: PathBuf, launch: Launch, policy: Policy) -> Self {
         static NEXT_INSTANCE: AtomicU64 = AtomicU64::new(1);
         Self {
@@ -105,6 +122,7 @@ impl Supervisor {
             reset: true,
             failures: 0,
             restart_at: Instant::now(),
+            shown_unavailable: BTreeSet::new(),
         }
     }
 

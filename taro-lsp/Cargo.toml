@@ -13,8 +13,10 @@ resolver = "2"
 blake3 = "1.8"
 compiler = { path = "../compiler", default-features = false }
 crossbeam-channel = "0.5"
+ecow = "0.2.6"
 lsp-server = "0.10"
 lsp-types = "0.97"
+rustc-hash = "2.1.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 toml = "0.8"

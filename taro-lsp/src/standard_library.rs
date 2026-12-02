@@ -144,6 +144,11 @@ impl StdCache {
 }
 
 impl Prepared {
+    /// The identity of the std sources this was prepared from.
+    pub fn digest(&self) -> &str {
+        &self.digest
+    }
+
     pub fn hydrate<'ctx>(&self, context: &'ctx CompilerContext<'ctx>) -> io::Result<()> {
         let config = context.store.arenas.configs.alloc(self.config.clone());
         self.snapshot.hydrate(Gcx::new(context, config))

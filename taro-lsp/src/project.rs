@@ -8,11 +8,8 @@ use compiler::{
         config::{Config, PackageKind, StdMode},
         source::SourceProvider,
     },
-    constants::{MANIFEST_FILE, STD_PACKAGE_PATH, STD_PREFIX},
-    package::{
-        manifest::{Manifest, SourceSpec},
-        utils::get_package_name,
-    },
+    constants::{MANIFEST_FILE, STD_PREFIX},
+    package::{manifest::Manifest, utils::get_package_name},
 };
 use serde::Deserialize;
 
@@ -32,6 +29,8 @@ struct PackagePreferences {
 pub struct Project {
     pub config: Config,
     pub prefs: Preferences,
+    /// The manifest requires packages, which the SDK's `taro` resolves.
+    pub requires_packages: bool,
 }
 
 impl Project {
@@ -61,6 +60,7 @@ impl Project {
             lint_warnings: true,
         };
         let mut prefs = Preferences::default();
+        let mut requires_packages = false;
         if !is_script {
             match sources.read_text(&root.join(MANIFEST_FILE)) {
                 Ok(source) => {
@@ -76,30 +76,11 @@ impl Project {
                     prefs = toml::from_str::<PackagePreferences>(source.text())
                         .map_err(io::Error::other)?
                         .language_server;
-                    for (alias, dependency) in normalized.dependencies {
-                        if dependency.package.0.as_str() != STD_PACKAGE_PATH || !attach_std {
-                            return Err(io::Error::other(format!(
-                                "typed analysis cannot resolve dependency '{}'",
-                                dependency.package.0
-                            )));
-                        }
-                        let SourceSpec::Path { abs } = dependency.source else {
-                            return Err(io::Error::other(
-                                "a requested standard-library version needs locally matching sources",
-                            ));
-                        };
-                        let actual = crate::bundle::std_digest(&abs)?;
-                        if prefs
-                            .std_digest
-                            .as_ref()
-                            .is_some_and(|expected| expected != &actual)
-                        {
-                            return Err(io::Error::other(
-                                "project standard-library source identities disagree",
-                            ));
-                        }
-                        prefs.std_digest = Some(actual);
-                        config.dependencies.insert(alias, STD_PREFIX.into());
+                    requires_packages = !normalized.dependencies.is_empty();
+                    if requires_packages && !attach_std {
+                        return Err(io::Error::other(
+                            "package dependencies need an installed Taro SDK",
+                        ));
                     }
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {}
@@ -116,6 +97,10 @@ impl Project {
                 "the project requests a standard library, but this analysis has no SDK or bundle",
             ));
         }
-        Ok(Self { config, prefs })
+        Ok(Self {
+            config,
+            prefs,
+            requires_packages,
+        })
     }
 }

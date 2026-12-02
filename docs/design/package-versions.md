@@ -190,8 +190,8 @@ Lockfile version 4:
 - A type mismatch between two types of the same name from different copies of one package adds a note
   naming both versions.
 
-The language server already refuses every dependency except `std`; it gets multiple copies when it
-starts resolving dependencies, using the same identifiers as the command line.
+The language server takes its packages from `taro package graph`, which resolves the lockfile offline
+with the same identifiers and labels as the command line, so it sees multiple copies the same way.
 
 ## 3. Dependency Commands
 

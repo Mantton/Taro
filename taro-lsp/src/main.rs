@@ -1,4 +1,5 @@
 mod bundle;
+mod dependencies;
 mod features;
 mod project;
 mod protocol;

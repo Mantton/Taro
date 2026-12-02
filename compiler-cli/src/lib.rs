@@ -85,6 +85,14 @@ pub enum PackageCommand {
         #[arg(long)]
         json: bool,
     },
+    /// Print the locked dependency graph as JSON, for the language server.
+    /// It never uses the network or writes the lockfile.
+    #[command(hide = true)]
+    Graph {
+        /// The project root.
+        #[arg(long, default_value = ".")]
+        path: PathBuf,
+    },
 }
 
 #[derive(Args, Clone, Debug)]
@@ -574,6 +582,7 @@ impl CommonCompileArgs {
             locked: self.locked,
             update_lock: self.update_lock,
             strict_env: ci_env_is_strict(),
+            offline: false,
         }
     }
 }

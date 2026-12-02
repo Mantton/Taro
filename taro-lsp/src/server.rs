@@ -316,6 +316,7 @@ impl Server {
             for supervisor in self.workspaces.values_mut().chain(active_std) {
                 match supervisor.drive(now) {
                     Some(Notice::Current(mode, product)) => {
+                        supervisor.available();
                         let diagnostics = features::diagnostics(supervisor, &product);
                         publish(
                             connection,
@@ -334,6 +335,14 @@ impl Server {
                     }
                     Some(Notice::Unavailable(error)) => {
                         publish(connection, supervisor, BTreeMap::new(), None)?;
+                        // Installed package sources are analyzed through the
+                        // projects that use them; advice to build there would
+                        // write into the package cache.
+                        if !is_installed_package(supervisor.root())
+                            && supervisor.first_unavailable(&error)
+                        {
+                            show_warning(connection, &error)?;
+                        }
                         log_warning(connection, error)?;
                     }
                     None => {}
@@ -641,6 +650,13 @@ impl Server {
             }
             notification::DidChangeWatchedFiles::METHOD => {
                 let params: DidChangeWatchedFilesParams = serde_json::from_value(note.params)?;
+                // A saved file can belong to a path dependency of another
+                // package, which the routing below cannot see.
+                if !params.changes.is_empty() {
+                    for supervisor in self.workspaces.values_mut() {
+                        supervisor.filesystem_changed();
+                    }
+                }
                 for change in params.changes {
                     let Some(path) = file_path(&change.uri) else {
                         continue;
@@ -755,6 +771,30 @@ fn send_error(
     connection
         .sender
         .send(Response::new_err(id, code as i32, message.into()).into())?;
+    Ok(())
+}
+
+/// Whether `root` lies in the package cache's installed sources.
+fn is_installed_package(root: &Path) -> bool {
+    compiler::package::utils::cache_home().is_ok_and(|cache| {
+        let sources = cache.join(compiler::constants::PACKAGE_SOURCE);
+        root.starts_with(&sources)
+            || sources
+                .canonicalize()
+                .is_ok_and(|sources| root.starts_with(sources))
+    })
+}
+
+/// Tells the user why analysis stopped, such as dependencies that need
+/// fetching, which a log message alone would hide.
+fn show_warning(connection: &Connection, reason: &str) -> Result<()> {
+    let params = lsp_types::ShowMessageParams {
+        typ: MessageType::WARNING,
+        message: format!("Taro: code analysis is unavailable: {reason}"),
+    };
+    connection
+        .sender
+        .send(Notification::new(notification::ShowMessage::METHOD.into(), params).into())?;
     Ok(())
 }
 

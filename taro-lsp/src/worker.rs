@@ -28,6 +28,7 @@ use compiler::{
 use crossbeam_channel::bounded;
 
 use crate::{
+    dependencies::{DependencyCache, Frozen, configure_root},
     project::Project,
     protocol::{self, AnalysisMode, AnalysisRequest, FromWorker, Inputs, Stamp, ToWorker},
     standard_library::{Installation, Prepared, StdCache, std_config},
@@ -83,7 +84,12 @@ pub fn run(environment: Environment) -> io::Result<()> {
         let result = if is_cancelled(&cancelled, stamp.revision) {
             Ok(None)
         } else {
-            workspace.analyze(stamp.revision, edit, &environment, Arc::clone(&cancelled))
+            let result =
+                workspace.analyze(stamp.revision, edit, &environment, Arc::clone(&cancelled));
+            if result.is_err() {
+                workspace.dependencies.forget_checked();
+            }
+            result
         };
         let reply = if is_cancelled(&cancelled, stamp.revision) {
             FromWorker::Cancelled(stamp)
@@ -133,6 +139,7 @@ struct Workspace {
     documents: BTreeMap<PathBuf, Arc<SourceText>>,
     sources: Option<Rc<WorkspaceSources>>,
     std_cache: StdCache,
+    dependencies: DependencyCache,
     previous: Option<(Arc<AnalysisProduct>, blake3::Hash)>,
 }
 
@@ -170,6 +177,7 @@ impl Workspace {
                     validate_path(&root, path)?;
                 }
                 self.root = root;
+                self.dependencies.forget_graph();
                 self.documents = documents
                     .into_iter()
                     .map(|(path, text)| (path, Arc::new(SourceText::new(text))))
@@ -242,10 +250,11 @@ impl Workspace {
             Environment::Installed(installation) => installation.is_std_root(&self.root)?,
             Environment::Bootstrap(_) => false,
         };
-        let project = if browsing_std {
+        let mut project = if browsing_std {
             Project {
                 config: std_config(self.root.clone()),
                 prefs: Default::default(),
+                requires_packages: false,
             }
         } else {
             Project::read(
@@ -289,9 +298,31 @@ impl Workspace {
                     (target, Some(prepared))
                 }
             };
+            let mut labels = Default::default();
+            let dependencies: &[Frozen] = if project.requires_packages {
+                let Environment::Installed(Installation::Sdk(sdk)) = environment else {
+                    return Err(io::Error::other(
+                        "package dependencies need an installed Taro SDK; a portable bundle cannot resolve them",
+                    ));
+                };
+                let std = prepared_std.expect("installed analysis prepares std");
+                let graph = self.dependencies.graph(sdk, &self.root)?;
+                configure_root(&mut project.config, &graph);
+                labels = graph.labels();
+                // Like std, dependencies are independent of the editor
+                // revision: finish checking them even if the user keeps typing.
+                let shutdown = Arc::clone(&cancelled);
+                self.dependencies.prepare(&graph, std, &target, move || {
+                    shutdown.load(Ordering::Acquire) == u64::MAX
+                })?
+            } else {
+                &[]
+            };
             let with_compiler = AnalysisSession {
                 config: &project.config,
                 std: prepared_std,
+                dependencies,
+                labels,
                 target,
                 sources,
                 cancelled,
@@ -330,6 +361,9 @@ impl Workspace {
 struct AnalysisSession<'a> {
     config: &'a Config,
     std: Option<&'a Prepared>,
+    /// Loaded after std, in dependency order.
+    dependencies: &'a [Frozen],
+    labels: rustc_hash::FxHashMap<ecow::EcoString, (ecow::EcoString, ecow::EcoString)>,
     target: TargetFacts,
     sources: Rc<WorkspaceSources>,
     cancelled: Arc<AtomicU64>,
@@ -384,6 +418,10 @@ impl AnalysisSession<'_> {
         if let Some(std) = self.std {
             std.hydrate(&context)?;
         }
+        for dependency in self.dependencies {
+            dependency.hydrate(&context)?;
+        }
+        *context.store.package_labels.borrow_mut() = self.labels.clone();
         Ok(analyze(&mut Compiler::new(&context, self.config)))
     }
 }

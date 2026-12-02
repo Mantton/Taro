@@ -82,11 +82,23 @@ pub struct SyncOptions {
     pub locked: bool,
     pub update_lock: bool,
     pub strict_env: bool,
+    /// Use only the lockfile and the sources already installed: anything
+    /// that would need the network, or the package cache lock, fails.
+    pub offline: bool,
 }
 
 impl SyncOptions {
     pub fn strict_mode(self) -> bool {
         (self.locked || self.strict_env) && !self.update_lock
+    }
+
+    /// How a strict sync's error says to bring the lockfile up to date.
+    fn refresh_remedy(self) -> &'static str {
+        if self.offline {
+            "run `taro build` to update it"
+        } else {
+            "run without --locked (or with --update-lock) to refresh it"
+        }
     }
 }
 
@@ -110,22 +122,34 @@ pub fn sync_dependencies(
     // dependency command's two renames, and again from deciding to rewrite
     // the lockfile or report drift until done. It is released while
     // resolving, so builds that agree with the lockfile never wait for one
-    // another.
+    // another. An offline sync never takes it: it writes nothing, so it
+    // must neither create the lock file nor wait for a dependency command.
+    // A read between that command's two renames is read again once the
+    // second rename changes the files.
     let mut project_lock = None;
     loop {
         let snapshot = {
             let _reading = match project_lock {
                 Some(_) => None,
+                None if options.offline => None,
                 None => Some(lock_project(&root).map_err(fail)?),
             };
             read_snapshot(&root).map_err(fail)?
         };
         let existing = load_lock(&lock_path, snapshot.lock.as_deref(), options)?;
         if existing.is_none() && options.strict_mode() {
-            eprintln!(
-                "error: lockfile '{}' is required in strict mode; run without --locked (or with --update-lock) to create it",
-                lock_path.display()
-            );
+            let message = if options.offline {
+                format!(
+                    "'{}' has no lockfile; run `taro build` to resolve its dependencies",
+                    root.display()
+                )
+            } else {
+                format!(
+                    "lockfile '{}' is required in strict mode; run without --locked (or with --update-lock) to create it",
+                    lock_path.display()
+                )
+            };
+            report("error", &message);
             return Err(ReportedError);
         }
 
@@ -139,7 +163,7 @@ pub fn sync_dependencies(
         // A dependency command may have replaced both files since they were
         // read: under the project lock, resolve again unless they still hold
         // what this resolution read.
-        if project_lock.is_none() {
+        if project_lock.is_none() && !options.offline {
             project_lock = Some(lock_project(&root).map_err(fail)?);
             if read_snapshot(&root).map_err(fail)? != snapshot {
                 continue;
@@ -159,10 +183,11 @@ pub fn sync_dependencies(
                     changes.into_iter().take(3).collect::<Vec<_>>().join("; ")
                 )
             };
+            let remedy = options.refresh_remedy();
             report(
                 "error",
                 &format!(
-                    "lockfile '{}' is out of date{changes}; run without --locked (or with --update-lock) to refresh it",
+                    "lockfile '{}' is out of date{changes}; {remedy}",
                     lock_path.display()
                 ),
             );
@@ -1269,9 +1294,10 @@ impl<'a> Actor<'a> {
                 .map(|index| format!("'{}'", refspec(&pending[index]).request_string()))
                 .collect();
             return Err(format!(
-                "the lockfile has no entry for '{}' that matches {}; run without --locked (or with --update-lock) to refresh it",
+                "the lockfile has no entry for '{}' that matches {}; {}",
                 package,
-                missed.join(", ")
+                missed.join(", "),
+                self.options.refresh_remedy()
             ));
         }
 
@@ -1837,7 +1863,11 @@ impl<'a> Actor<'a> {
                     package, revision, e
                 );
                 if chosen.locked_hash.is_some() {
-                    message.push_str("; `--update-lock` resolves it again");
+                    message.push_str(if self.options.offline {
+                        "; `taro update` resolves it again"
+                    } else {
+                        "; `--update-lock` resolves it again"
+                    });
                 }
                 message
             })?
@@ -1910,7 +1940,7 @@ impl<'a> Actor<'a> {
                 return Ok(None);
             }
             return Err(format!(
-                "the lockfile says '{}' at {} is version {}, but its manifest declares {}; run without --locked (or with --update-lock) to refresh it",
+                "the lockfile says '{}' at {} is version {}, but its manifest declares {}; {}",
                 package,
                 revision,
                 locked_version
@@ -1921,6 +1951,7 @@ impl<'a> Actor<'a> {
                     .version
                     .as_ref()
                     .map_or_else(|| "none".to_string(), ToString::to_string),
+                self.options.refresh_remedy(),
             ));
         }
         let manifest = manifest.normalize(&destination, &DiskSources)?;
@@ -2134,7 +2165,14 @@ impl<'a> Actor<'a> {
 
     /// Takes the cache-wide lock before the first read or write of the shared
     /// package store and installed sources; it is released when sync ends.
+    /// Every fetch and install takes the package cache lock first, so an
+    /// offline sync stops here, without waiting for a build that holds it.
     fn lock_cache(&mut self) -> Result<(), String> {
+        if self.options.offline {
+            return Err(
+                "some dependencies are not downloaded yet; run `taro build` to fetch them".into(),
+            );
+        }
         if self.cache_lock.is_none() {
             self.cache_lock = Some(lock_package_cache()?);
         }
@@ -2798,6 +2836,7 @@ mod tests {
         locked: true,
         update_lock: false,
         strict_env: false,
+        offline: false,
     };
 
     #[test]
@@ -2956,6 +2995,7 @@ mod tests {
             locked: false,
             update_lock: true,
             strict_env: true,
+            offline: false,
         };
 
         assert!(!options.strict_mode());
@@ -4842,5 +4882,107 @@ mod tests {
             newest.join().expect("thread"),
             Some(semver::Version::new(1, 2, 0))
         );
+    }
+
+    const OFFLINE: SyncOptions = SyncOptions {
+        locked: true,
+        update_lock: false,
+        strict_env: false,
+        offline: true,
+    };
+
+    /// Runs an offline sync on another thread, failing the test if it waits
+    /// for the package cache lock.
+    fn offline_sync(fixture: &GitFixture) -> (bool, String) {
+        let root = fixture.root.clone();
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            REPORTED.lock().unwrap().clear();
+            let ok = super::sync_dependencies(root, OFFLINE).is_ok();
+            let reported = std::mem::take(&mut *REPORTED.lock().unwrap()).join("\n");
+            let _ = sender.send((ok, reported));
+        });
+        receiver
+            .recv_timeout(std::time::Duration::from_secs(60))
+            .expect("an offline sync must not wait for the package cache lock")
+    }
+
+    #[test]
+    fn offline_syncs_use_only_the_lockfile_and_installed_sources() {
+        let fixture = git_fixture("offline", &dep_manifest(DEP, "1.2.0"));
+        let (ok, reported) = offline_sync(&fixture);
+        assert!(!ok);
+        assert!(
+            reported.contains("has no lockfile; run `taro build`"),
+            "{reported}"
+        );
+        // It writes nothing into the project, not even the project lock.
+        assert!(!fixture.root.join("target").exists());
+
+        assert!(fixture.sync(SyncOptions::default()));
+        let lock = read(&fixture.root.join("package.lock"));
+        // Installed sources need neither the upstream nor the index.
+        let moved = fixture.upstream.with_extension("moved");
+        std::fs::rename(&fixture.upstream, &moved).expect("move upstream");
+        let _index = fixture.unreachable_index();
+        let graph = crate::package::graph::locked(fixture.root.clone())
+            .ok()
+            .expect("offline graph");
+        let installed = fixture.installed_manifest();
+        let installed = installed.parent().unwrap().canonicalize().unwrap();
+        let [dependency, root] = &graph.packages[..] else {
+            panic!("{graph:?}");
+        };
+        assert_eq!(dependency.name, DEP);
+        assert_eq!(dependency.src, installed);
+        assert!(!dependency.path_source);
+        assert_eq!(root.name, "github.com/example/root");
+        assert_eq!(root.src, fixture.root.canonicalize().unwrap());
+        assert!(root.path_source);
+        assert_eq!(
+            root.dependencies.iter().collect::<Vec<_>>(),
+            [(&"dep".to_string(), &dependency.identifier)]
+        );
+
+        // Missing sources are reported, never fetched, even while a build
+        // holds the package cache lock and a dependency command the project
+        // lock.
+        std::fs::remove_dir_all(&installed).expect("remove install");
+        let _build = super::lock_package_cache().expect("cache lock");
+        let _command = super::lock_project(&fixture.root).expect("project lock");
+        let (ok, reported) = offline_sync(&fixture);
+        assert!(!ok);
+        assert!(
+            reported.contains("not downloaded yet; run `taro build` to fetch them"),
+            "{reported}"
+        );
+        assert!(!installed.exists());
+        assert_eq!(read(&fixture.root.join("package.lock")), lock);
+
+        // An out-of-date lockfile is reported, never rewritten.
+        write_manifest(
+            &fixture.root,
+            "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n",
+        );
+        let (ok, reported) = offline_sync(&fixture);
+        assert!(!ok);
+        assert!(
+            reported.contains("is out of date")
+                && reported.contains("run `taro build` to update it"),
+            "{reported}"
+        );
+        assert_eq!(read(&fixture.root.join("package.lock")), lock);
+
+        // So is a requirement added by hand that the lockfile lacks, without
+        // the command-line flags the user never passed.
+        fixture.require("version = \"^1.3\"", "");
+        let (ok, reported) = offline_sync(&fixture);
+        assert!(!ok);
+        assert!(
+            reported.contains("has no entry") && reported.contains("run `taro build` to update it"),
+            "{reported}"
+        );
+        assert!(!reported.contains("--locked"), "{reported}");
+        assert_eq!(read(&fixture.root.join("package.lock")), lock);
     }
 }

@@ -39,7 +39,13 @@ target = "aarch64-apple-darwin"
 std_digest = "<digest from the installed bundle>"
 ```
 
-The pilot reports typed analysis as unavailable when that target or source identity is missing or a project depends on an unresolved package. The `--target-facts` developer option starts bootstrap analysis with one descriptor.
+The pilot reports typed analysis as unavailable when that target or source identity is missing. The `--target-facts` developer option starts bootstrap analysis with one descriptor.
+
+### Package dependencies
+
+A project's dependencies come from the SDK's `taro package graph`. It reads `package.lock` and the sources already installed in the package cache, as a locked build does. It never uses the network, never writes the lockfile and never waits for a build that holds the cache lock. The server checks each dependency once, in dependency order, and reuses the result. It reads the graph again after any watched file changes on disk, and checks a path dependency again when its sources change. Unsaved changes to `package.toml` take effect once it is saved.
+
+When the project has no lockfile, the lockfile is out of date, or a dependency is not installed yet, the editor shows why analysis is unavailable, such as "run `taro build` to fetch them". It shows each reason once until analysis works again. Dependencies need an installed SDK; a portable bundle or bootstrap analysis cannot resolve them.
 
 ## Use in VS Code
 
