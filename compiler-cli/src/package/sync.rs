@@ -1,10 +1,12 @@
 use crate::package::{
     git::{self, RemoteRefs, Route},
     index,
-    lockfile::{self, LoadError, LockFile, LockPackage, LockSourceType},
+    lines::{self, Line},
+    lockfile::{self, LoadError, LockEdge, LockFile, LockPackage, LockSourceType},
     manifest::{
-        DependencyGraph, Manifest, NormalizedManifest, read_declared, PackageIdentifier, RefSpec, ResolvedPackage,
+        DependencyGraph, Manifest, NormalizedManifest, PackageIdentifier, RefSpec, ResolvedPackage,
         ResolvedSource, SourceSpec, UnresolvedDependency, ValidatedDependencyGraph, installed_path,
+        read_declared,
     },
     tree,
     utils::{cache_home, derive_git_url},
@@ -162,7 +164,9 @@ fn sync(
         options,
         lockfile: existing_lock.clone(),
         root_package: None,
-        resolution_map: Default::default(),
+        edges: Default::default(),
+        group_requests: Default::default(),
+        materialized: Default::default(),
         package_manifests: Default::default(),
         package_dependencies: Default::default(),
         resolved_package_dependencies: Default::default(),
@@ -189,17 +193,32 @@ fn sync(
         ReportedError
     })?;
 
-    let lock_changed = if let Some(current) = existing_lock {
-        !lockfile::equivalent(&current, &desired_lock)
+    let lock_changed = if let Some(current) = &existing_lock {
+        !lockfile::equivalent(current, &desired_lock)
     } else {
         true
     };
 
     if lock_changed {
         if options.strict_mode() {
-            eprintln!(
-                "error: lockfile '{}' is out of date; run without --locked (or with --update-lock) to refresh it",
-                lock_path.display()
+            let changes = existing_lock
+                .as_ref()
+                .map(|current| drift_edges(current, &desired_lock))
+                .unwrap_or_default();
+            let changes = if changes.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " ({})",
+                    changes.into_iter().take(3).collect::<Vec<_>>().join("; ")
+                )
+            };
+            report(
+                "error",
+                &format!(
+                    "lockfile '{}' is out of date{changes}; run without --locked (or with --update-lock) to refresh it",
+                    lock_path.display()
+                ),
             );
             return Err(ReportedError);
         }
@@ -224,7 +243,12 @@ struct Actor<'arena> {
     lockfile: Option<LockFile>,
     root_package: Option<RPkg<'arena>>,
 
-    resolution_map: FxHashMap<UPkg<'arena>, RPkg<'arena>>,
+    /// Each parent's selections by alias, once resolution settles.
+    edges: Edges<'arena>,
+    /// The requests each selection satisfies.
+    group_requests: FxHashMap<RPkg<'arena>, Vec<String>>,
+    /// Revisions already fetched and checked, by how they were chosen.
+    materialized: FxHashMap<MaterializeKey, RPkg<'arena>>,
 
     package_manifests: FxHashMap<RPkg<'arena>, NormalizedManifest>,
     package_dependencies: FxHashMap<RPkg<'arena>, Vec<(EcoString, UPkg<'arena>)>>,
@@ -244,10 +268,10 @@ struct Actor<'arena> {
     cache_lock: Option<std::fs::File>,
     /// Packages whose locked selection this Taro cannot build, so they
     /// resolve again as if they were not locked.
-    unlocked: FxHashSet<EcoString>,
+    unlocked: FxHashSet<String>,
     /// Notes about newer releases this Taro cannot build, by package and the
     /// revision selected instead. Only those for final selections are shown.
-    taro_notes: FxHashMap<EcoString, (git2::Oid, String)>,
+    taro_notes: FxHashMap<(EcoString, git2::Oid), String>,
 }
 
 struct Arenas {
@@ -258,18 +282,302 @@ struct Arenas {
 type UPkg<'a> = internment::ArenaIntern<'a, UnresolvedDependency>;
 type RPkg<'a> = internment::ArenaIntern<'a, ResolvedPackage>;
 
-/// Git requests are grouped by package name alone: one name is one package,
-/// whatever URL it is fetched from.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct GitGroupKey {
-    package: PackageIdentifier,
+/// Each parent's resolved dependencies, by alias.
+type Edges<'a> = FxHashMap<(RPkg<'a>, EcoString), RPkg<'a>>;
+
+#[derive(Default)]
+struct Pass<'a> {
+    edges: Edges<'a>,
+    conflicts: Vec<String>,
+    /// The requests each selection satisfies, for the lockfile.
+    group_requests: FxHashMap<RPkg<'a>, Vec<String>>,
 }
 
-#[derive(Clone)]
-struct GitRequest<'a> {
+struct PendingRequest<'a> {
+    parent: RPkg<'a>,
+    alias: EcoString,
     udep: UPkg<'a>,
-    refspec: RefSpec,
-    requested: EcoString,
+}
+
+/// What a package may be selected from.
+#[derive(Default)]
+struct Releases {
+    candidates: Vec<Release>,
+    /// The index listing, for an indexed package.
+    listing: Option<index::Listing>,
+}
+
+impl Releases {
+    /// The release `revision` is, when it is one of version `version`: a
+    /// buildable, non-yanked index line, or an unambiguous SemVer tag.
+    fn release_of(
+        &self,
+        revision: git2::Oid,
+        version: Option<&semver::Version>,
+    ) -> Option<&Release> {
+        let version = version?;
+        self.candidates.iter().find(|release| {
+            release.candidate.revision == revision
+                && release.candidate.version == *version
+                && release.ambiguous.is_none()
+        })
+    }
+}
+
+struct Release {
+    candidate: lines::Candidate,
+    tag: String,
+    /// The index line, for an indexed package.
+    entry: Option<index::Entry>,
+    /// Why this version cannot be selected, when its tags disagree.
+    ambiguous: Option<String>,
+}
+
+/// How a fixed selection was found.
+#[derive(Clone, Default)]
+struct FixedInfo {
+    /// The tag requested, if the selector is one.
+    tag: Option<String>,
+    routes: Vec<Route>,
+    /// The release the commit is, when it is one.
+    release: Option<ReleaseInfo>,
+}
+
+/// A release, as recorded for a fixed selection placed as one.
+#[derive(Clone)]
+struct ReleaseInfo {
+    tag: String,
+    /// The index line, for an indexed release.
+    entry: Option<index::Entry>,
+    version: semver::Version,
+}
+
+/// Records how a fixed selection of `revision` was found, merged with other
+/// selectors of the same commit so the result never depends on visit order:
+/// every route is kept, and the least tag selector is recorded.
+fn merge_fixed(
+    fixed_info: &mut FxHashMap<git2::Oid, FixedInfo>,
+    revision: git2::Oid,
+    info: FixedInfo,
+) {
+    let Some(existing) = fixed_info.get_mut(&revision) else {
+        fixed_info.insert(revision, info);
+        return;
+    };
+    existing.tag = match (existing.tag.take(), info.tag) {
+        (Some(a), Some(b)) => Some(a.min(b)),
+        (a, b) => a.or(b),
+    };
+    for route in info.routes {
+        let known = existing.routes.iter().any(|known| match (known, &route) {
+            (Route::Commit, Route::Commit) => true,
+            (Route::Ref(a), Route::Ref(b)) => a == b,
+            _ => false,
+        });
+        if !known {
+            existing.routes.push(route);
+        }
+    }
+}
+
+impl From<&Release> for ReleaseInfo {
+    fn from(release: &Release) -> Self {
+        ReleaseInfo {
+            tag: release.tag.clone(),
+            entry: release.entry.clone(),
+            version: release.candidate.version.clone(),
+        }
+    }
+}
+
+/// What a materialized selection was checked against: a cached selection is
+/// reused only for the same expectations.
+type MaterializeKey = (
+    EcoString,
+    git2::Oid,
+    Option<String>,
+    bool,
+    Option<String>,
+    Option<semver::Version>,
+    Option<Option<semver::Version>>,
+);
+
+/// A revision chosen for one line, before it is fetched and checked.
+struct Chosen {
+    revision: git2::Oid,
+    tag: Option<String>,
+    indexed: bool,
+    /// The index line it must match.
+    index_entry: Option<index::Entry>,
+    /// Set for a locked revision, which is installed and verified instead.
+    locked_hash: Option<String>,
+    routes: Vec<Route>,
+    /// For a release, the version its manifest must declare.
+    release_version: Option<semver::Version>,
+    /// For a locked selection, its lock node and the version the lock
+    /// recorded, which its manifest must still declare.
+    locked: Option<(String, Option<semver::Version>)>,
+}
+
+/// A pass's edges in a stable form, to recognise a state seen before.
+fn state_key(edges: &Edges<'_>) -> Vec<(String, String, String)> {
+    // The whole selection, not its identifier: two selections of one
+    // commit (through a branch, and as a release) are different states.
+    let id = |package: &ResolvedPackage| format!("{package:?}");
+    let mut key: Vec<_> = edges
+        .iter()
+        .map(|((parent, alias), selection)| (id(parent), alias.to_string(), id(selection)))
+        .collect();
+    key.sort();
+    key
+}
+
+/// The dependency edges that differ between `old` and `new`, naming each
+/// parent and target with its version, for drift messages.
+fn drift_edges(old: &LockFile, new: &LockFile) -> Vec<String> {
+    fn label(lock: &LockFile, node: &str) -> String {
+        lock.package
+            .iter()
+            .find(|entry| entry.node == node)
+            .map_or_else(
+                || node.to_string(),
+                |entry| match &entry.version {
+                    Some(version) => format!("{} {}", entry.name, version),
+                    None => entry.name.clone(),
+                },
+            )
+    }
+    fn edges(lock: &LockFile) -> BTreeMap<(String, String), (String, String)> {
+        let mut out = BTreeMap::new();
+        for (alias, edge) in &lock.root.deps {
+            out.insert(
+                ("the root".to_string(), alias.clone()),
+                (label(lock, &edge.node), edge.request.clone()),
+            );
+        }
+        for entry in &lock.package {
+            let parent = format!("'{}'", label(lock, &entry.node));
+            for (alias, edge) in &entry.deps {
+                out.insert(
+                    (parent.clone(), alias.clone()),
+                    (label(lock, &edge.node), edge.request.clone()),
+                );
+            }
+        }
+        out
+    }
+    let (old, new) = (edges(old), edges(new));
+    let keys: std::collections::BTreeSet<_> = old.keys().chain(new.keys()).collect();
+    keys.into_iter()
+        .filter(|key| old.get(*key) != new.get(*key))
+        .map(|(parent, alias)| {
+            let key = (parent.clone(), alias.clone());
+            let change = match (old.get(&key), new.get(&key)) {
+                (Some((target, request)), Some((now, now_request))) => {
+                    format!("locked {target} through {request}, now {now} through {now_request}")
+                }
+                (None, Some((now, request))) => format!("new, {now} through {request}"),
+                (Some((target, request)), None) => {
+                    format!("locked {target} through {request}, no longer required")
+                }
+                (None, None) => unreachable!("the key comes from one of the locks"),
+            };
+            format!("{parent}'s '{alias}': {change}")
+        })
+        .collect()
+}
+
+/// A full 40-digit lowercase commit ID, as this Taro writes: `Oid::from_str`
+/// would pad a shortened one.
+fn valid_revision(revision: &str) -> bool {
+    revision.len() == 40
+        && revision
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+/// Whether `hash` is a tree hash this Taro writes: a lock entry with any
+/// other hash cannot be verified, so it never replays.
+fn valid_tree_hash(hash: &str) -> bool {
+    hash.strip_prefix(tree::SCHEME)
+        .and_then(|rest| rest.strip_prefix(':'))
+        .is_some_and(|hex| {
+            hex.len() == 64
+                && hex
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+        })
+}
+
+/// The SemVer requests `placement` put on `line`.
+fn release_reqs(
+    placement: &lines::Placement<usize>,
+    pending: &[PendingRequest<'_>],
+    line: Line,
+) -> Vec<semver::VersionReq> {
+    placement
+        .requests
+        .iter()
+        .filter(|(_, placed)| placed.as_ref().ok() == Some(&line))
+        .filter_map(|(index, _)| match &pending[*index].udep.source {
+            SourceSpec::Git {
+                refspec: RefSpec::Version(req),
+                ..
+            } => Some(req.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// A note about the newest release on `line` satisfying `reqs`, when it is
+/// newer than `chosen` and this Taro cannot build it.
+fn newer_unbuildable(
+    listing: &index::Listing,
+    reqs: &[semver::VersionReq],
+    line: Line,
+    chosen: &semver::Version,
+    package: &str,
+) -> Option<String> {
+    let newest = listing
+        .entries
+        .iter()
+        .filter(|entry| !entry.yanked)
+        .filter_map(|entry| Some((entry.version().ok()?, entry)))
+        .filter(|(version, _)| {
+            Line::of(version) == line && reqs.iter().all(|req| req.matches(version))
+        })
+        .max_by(|(a, _), (b, _)| a.cmp_precedence(b))?;
+    if newest.1.buildable() || newest.0.cmp_precedence(chosen).is_le() {
+        return None;
+    }
+    Some(format!(
+        "'{package}' {} is written for Taro {}, which this Taro ({}) cannot build; using {}",
+        newest.1.version,
+        newest
+            .1
+            .taro
+            .clone()
+            .unwrap_or_else(|| toolchain::UNDECLARED.to_string()),
+        toolchain::running(),
+        chosen
+    ))
+}
+
+/// The `version` a manifest declares, read without the rest of it.
+fn manifest_version(text: &str) -> Result<Option<semver::Version>, String> {
+    let value = toml::from_str::<toml::Value>(text).map_err(|e| e.to_string())?;
+    match value
+        .get("package")
+        .and_then(|package| package.get("version"))
+    {
+        None => Ok(None),
+        Some(version) => {
+            let text = version.as_str().ok_or("`version` is not a string")?;
+            semver::Version::parse(text)
+                .map(Some)
+                .map_err(|e| format!("`version` is invalid: {e}"))
+        }
+    }
 }
 
 impl<'a> Actor<'a> {
@@ -310,7 +618,7 @@ impl<'a> Actor<'a> {
     /// resolution; a later pass may have chosen another version.
     fn keep_final_taro_notes(&mut self) {
         let notes = std::mem::take(&mut self.taro_notes);
-        for (name, (revision, note)) in notes {
+        for ((name, revision), note) in notes {
             let selected = self.package_dependencies.keys().any(|selection| {
                 selection.package.0 == name
                     && matches!(&selection.source, ResolvedSource::Git { revision: r, .. } if *r == revision)
@@ -361,6 +669,7 @@ impl<'a> Actor<'a> {
         })?;
         let root_package = self.intern_rdep(ResolvedPackage {
             package: root_manifest.path.clone(),
+            version: root_manifest.version.clone(),
             source: ResolvedSource::Path {
                 abs: root_path.clone(),
             },
@@ -372,117 +681,139 @@ impl<'a> Actor<'a> {
         Ok(root_package)
     }
 
+    /// Resolves the graph in passes over the previous pass's selections, so
+    /// results never depend on the order packages are visited, until the
+    /// selections and every parent's edges stop changing.
     fn resolve_package_selections(&mut self, root_package: RPkg<'a>) -> CompileResult<()> {
-        let mut active_git_selections = FxHashMap::<GitGroupKey, RPkg<'a>>::default();
-
+        let fail = |message: String| {
+            report("error", &message);
+            ReportedError
+        };
+        let mut edges = Edges::default();
+        let mut seen = FxHashSet::default();
         for _ in 0..64 {
-            self.resolution_map.clear();
-            self.package_dependencies.clear();
-
-            let mut pending = vec![root_package];
-            let mut seen_packages = FxHashSet::default();
-            let mut git_groups = FxHashMap::<GitGroupKey, Vec<GitRequest<'a>>>::default();
-
-            while let Some(package) = pending.pop() {
-                if !seen_packages.insert(package) {
-                    continue;
-                }
-
-                let manifest = self
-                    .package_manifests
-                    .get(&package)
-                    .ok_or_else(|| {
-                        eprintln!(
-                            "error: internal resolver missing manifest for '{}'",
-                            package.package.0
-                        );
-                        ReportedError
-                    })?
-                    .clone();
-                let is_root_manifest = Some(package) == self.root_package;
-                let mut deps_for_package = Vec::new();
-
-                for (alias, dependency) in manifest.dependencies.clone().into_iter() {
-                    if matches!(dependency.source, SourceSpec::Path { .. }) && !is_root_manifest {
-                        eprintln!(
-                            "error: dependency '{}' declares a transitive path dependency ('{}'), but path dependencies are only allowed in the root manifest",
-                            manifest.path.0, dependency.package.0
-                        );
-                        return Err(ReportedError);
+            let pass = self.resolution_pass(root_package, &edges).map_err(fail)?;
+            if pass.edges == edges {
+                if !pass.conflicts.is_empty() {
+                    for conflict in &pass.conflicts {
+                        report("error", conflict);
                     }
-
-                    let udep = self.intern_udep(dependency);
-                    deps_for_package.push((alias, udep));
-
-                    match &udep.source {
-                        SourceSpec::Path { .. } => {
-                            let selection = self.resolve_path_dependency(udep).map_err(|err| {
-                                report("error", &format!("failed to resolve path dependency: {err}"));
-                                ReportedError
-                            })?;
-                            self.resolution_map.insert(udep, selection);
-                            pending.push(selection);
-                        }
-                        SourceSpec::Git { transport, refspec } => {
-                            if let Some(transport) = transport {
-                                if !is_root_manifest {
-                                    eprintln!(
-                                        "error: dependency '{}' sets `git` for '{}', but only the root manifest may choose where a package is fetched from",
-                                        manifest.path.0, udep.package.0
-                                    );
-                                    return Err(ReportedError);
-                                }
-                                self.transports
-                                    .insert(udep.package.clone(), transport.clone());
-                            }
-                            let key = GitGroupKey {
-                                package: udep.package.clone(),
-                            };
-                            let requested = refspec.request_string();
-                            git_groups.entry(key.clone()).or_default().push(GitRequest {
-                                udep,
-                                refspec: refspec.clone(),
-                                requested,
-                            });
-
-                            if let Some(selection) = active_git_selections.get(&key) {
-                                pending.push(*selection);
-                            }
-                        }
-                    }
+                    return Err(ReportedError);
                 }
-
-                self.package_dependencies.insert(package, deps_for_package);
-            }
-
-            let mut next_git_selections = FxHashMap::<GitGroupKey, RPkg<'a>>::default();
-            for (key, requests) in git_groups {
-                let (selection, manifest) =
-                    self.resolve_git_group(&key, &requests).map_err(|err| {
-                        report("error", &format!("failed to resolve git dependency: {}", err));
-                        ReportedError
-                    })?;
-
-                for request in requests {
-                    self.resolution_map.insert(request.udep, selection);
-                }
-
-                self.package_manifests.entry(selection).or_insert(manifest);
-                next_git_selections.insert(key, selection);
-            }
-
-            let selected_manifest_not_traversed = next_git_selections
-                .values()
-                .any(|selection| !seen_packages.contains(selection));
-            if next_git_selections == active_git_selections && !selected_manifest_not_traversed {
+                self.edges = pass.edges;
+                self.group_requests = pass.group_requests;
                 return Ok(());
             }
+            if !seen.insert(state_key(&pass.edges)) {
+                let mut names: Vec<_> = pass
+                    .edges
+                    .values()
+                    .map(|selection| selection.package.0.to_string())
+                    .collect();
+                names.sort();
+                names.dedup();
+                return Err(fail(format!(
+                    "dependency resolution keeps changing its selections of {}; pin one of them with an exact version",
+                    names.join(", ")
+                )));
+            }
+            edges = pass.edges;
+        }
+        Err(fail("dependency resolution did not settle".into()))
+    }
 
-            active_git_selections = next_git_selections;
+    /// One pass: collects every request reachable from the root through the
+    /// previous pass's `edges`, then places each package's requests on lines.
+    fn resolution_pass(
+        &mut self,
+        root: RPkg<'a>,
+        snapshot: &Edges<'a>,
+    ) -> Result<Pass<'a>, String> {
+        self.package_dependencies.clear();
+        let mut pass = Pass::default();
+        let mut requests = BTreeMap::<PackageIdentifier, Vec<PendingRequest<'a>>>::new();
+        let mut paths = FxHashMap::<PackageIdentifier, RPkg<'a>>::default();
+        let mut pending = vec![root];
+        let mut seen = FxHashSet::default();
+        while let Some(package) = pending.pop() {
+            if !seen.insert(package) {
+                continue;
+            }
+            let manifest = self
+                .package_manifests
+                .get(&package)
+                .ok_or_else(|| {
+                    format!(
+                        "internal resolver missing manifest for '{}'",
+                        package.package.0
+                    )
+                })?
+                .clone();
+            let is_root = package == root;
+            let mut dependencies: Vec<_> = manifest.dependencies.into_iter().collect();
+            dependencies.sort_by(|(a, _), (b, _)| a.cmp(b));
+            let mut deps_for_package = Vec::new();
+            for (alias, dependency) in dependencies {
+                if dependency.package == manifest.path {
+                    return Err(format!(
+                        "'{}' requires its own package name as '{}'",
+                        manifest.path.0, alias
+                    ));
+                }
+                let udep = self.intern_udep(dependency);
+                deps_for_package.push((alias.clone(), udep));
+                match &udep.source {
+                    SourceSpec::Path { .. } => {
+                        if !is_root {
+                            return Err(format!(
+                                "dependency '{}' declares a transitive path dependency ('{}'), but path dependencies are only allowed in the root manifest",
+                                manifest.path.0, udep.package.0
+                            ));
+                        }
+                        let selection = self
+                            .resolve_path_dependency(udep)
+                            .map_err(|e| format!("failed to resolve path dependency: {e}"))?;
+                        paths.insert(udep.package.clone(), selection);
+                        pass.edges.insert((package, alias), selection);
+                        pending.push(selection);
+                    }
+                    SourceSpec::Git { transport, .. } => {
+                        if let Some(transport) = transport {
+                            if !is_root {
+                                return Err(format!(
+                                    "dependency '{}' sets `git` for '{}', but only the root manifest may choose where a package is fetched from",
+                                    manifest.path.0, udep.package.0
+                                ));
+                            }
+                            self.transports
+                                .insert(udep.package.clone(), transport.clone());
+                        }
+                        if let Some(selection) = snapshot.get(&(package, alias.clone())) {
+                            pending.push(*selection);
+                        }
+                        requests
+                            .entry(udep.package.clone())
+                            .or_default()
+                            .push(PendingRequest {
+                                parent: package,
+                                alias,
+                                udep,
+                            });
+                    }
+                }
+            }
+            self.package_dependencies.insert(package, deps_for_package);
         }
 
-        eprintln!("error: dependency resolution did not converge");
-        Err(ReportedError)
+        // The root is a path copy of its own package: a request for it on
+        // its line selects the root (a cycle), never a second copy.
+        paths.entry(root.package.clone()).or_insert(root);
+        for (name, requests) in requests {
+            let path = paths.get(&name).copied();
+            self.place_package(&name, &requests, path, &mut pass)
+                .map_err(|e| format!("failed to resolve git dependency: {e}"))?;
+        }
+        Ok(pass)
     }
 
     fn resolve_path_dependency(&mut self, dependency: UPkg<'a>) -> Result<RPkg<'a>, String> {
@@ -494,8 +825,17 @@ impl<'a> Actor<'a> {
         };
         let manifest = read_manifest(abs, Some(&dependency.package.0))?;
         let manifest = manifest.normalize(abs, &DiskSources)?;
+        if manifest.path != dependency.package {
+            return Err(format!(
+                "'{}' is the package '{}', not '{}'",
+                abs.display(),
+                manifest.path.0,
+                dependency.package.0
+            ));
+        }
         let dependency = self.intern_rdep(ResolvedPackage {
             package: dependency.package.clone(),
+            version: manifest.version.clone(),
             source: ResolvedSource::Path { abs: abs.clone() },
             kind: manifest.kind,
             no_std_prelude: manifest.no_std_prelude,
@@ -503,6 +843,7 @@ impl<'a> Actor<'a> {
         self.package_manifests.entry(dependency).or_insert(manifest);
         Ok(dependency)
     }
+
     /// The URL `package` is fetched from: the root manifest's `git` override,
     /// or the HTTPS URL its name implies.
     fn fetch_url(&self, package: &PackageIdentifier) -> Result<EcoString, String> {
@@ -517,167 +858,784 @@ impl<'a> Actor<'a> {
         })
     }
 
-    fn resolve_git_group(
-        &mut self,
-        key: &GitGroupKey,
-        requests: &[GitRequest<'a>],
-    ) -> Result<(RPkg<'a>, NormalizedManifest), String> {
-        let request_strings = normalized_request_strings(requests);
-
-        let name = key.package.0.clone();
-        let url = self.fetch_url(&key.package)?;
-        let lock_hit = if self.options.update_lock || self.unlocked.contains(&name) {
-            None
-        } else {
-            self.lockfile.as_ref().and_then(|lock| {
-                lock.find_git_requests(&name, &url, &request_strings)
-                    .cloned()
-            })
+    /// The previous lock's selections of `name` from `url`, unless the lock
+    /// may not be used for it.
+    fn locked_entries(&self, name: &str, url: &str) -> Vec<LockPackage> {
+        if self.options.update_lock {
+            return Vec::new();
+        }
+        let Some(lock) = &self.lockfile else {
+            return Vec::new();
         };
+        lock.package
+            .iter()
+            .filter(|entry| {
+                matches!(
+                    entry.source_type,
+                    LockSourceType::Git | LockSourceType::Index
+                ) && entry.name == name
+                    && entry.url.as_deref() == Some(url)
+                    // An entry without a tree hash cannot be installed
+                    // offline, so it never replays (9).
+                    && entry.tree_hash.as_deref().is_some_and(valid_tree_hash)
+                    && !self.unlocked.contains(&entry.node)
+            })
+            .cloned()
+            .collect()
+    }
 
-        let mut index_entry = None;
-        let (revision, tag, locked_hash, indexed) = if let Some(entry) = lock_hit {
-            let revision_str = entry.revision.as_ref().ok_or_else(|| {
-                format!("lockfile entry for '{}' is missing revision", name)
-            })?;
-            let revision = git2::Oid::from_str(revision_str).map_err(|e| {
-                format!(
-                    "invalid lockfile revision '{}' for '{}': {}",
-                    revision_str, name, e
-                )
-            })?;
-            let tree_hash = entry.tree_hash.clone().ok_or_else(|| {
-                format!("lockfile entry for '{}' is missing tree_hash", name)
-            })?;
-            self.ensure_locked_install(&name, &url, revision, entry.tag.as_deref(), &tree_hash)?;
-            let indexed = entry.source_type == LockSourceType::Index;
-            (revision, entry.tag.map(EcoString::from), Some(tree_hash), indexed)
+    /// The previous lock's edge for `request`, unless the lock may not be
+    /// used.
+    fn lock_edge(&self, request: &PendingRequest<'a>) -> Option<&LockEdge> {
+        if self.options.update_lock {
+            return None;
+        }
+        let lock = self.lockfile.as_ref()?;
+        let root = self.root_package?;
+        let edges = if request.parent == root {
+            &lock.root.deps
         } else {
-            // Under --locked (or CI) a lock miss fails before anything is
-            // fetched; the drift check would reject the result anyway.
-            if self.options.strict_mode() {
-                return Err(format!(
-                    "the lockfile has no entry for '{}' that matches its requests; run without --locked (or with --update-lock) to refresh it",
-                    name
-                ));
+            let node = lockfile::node_from_resolved(&request.parent, &root.path().ok()?).ok()?;
+            &lock.package.iter().find(|entry| entry.node == node)?.deps
+        };
+        edges.get(request.alias.as_str())
+    }
+
+    /// Whether `request`'s lock edge selects the root's path dependency
+    /// `path`, which still accepts it.
+    fn replays_to_path(&self, request: &PendingRequest<'a>, path: RPkg<'a>) -> bool {
+        let (Some(edge), Some(root)) = (self.lock_edge(request), self.root_package) else {
+            return false;
+        };
+        let Ok(root_path) = root.path() else {
+            return false;
+        };
+        let SourceSpec::Git {
+            refspec: RefSpec::Version(req),
+            ..
+        } = &request.udep.source
+        else {
+            // A fixed selector conflicts with the override.
+            return false;
+        };
+        lockfile::node_from_resolved(&path, &root_path).is_ok_and(|node| node == edge.node)
+            && path
+                .version
+                .as_ref()
+                .is_none_or(|version| req.matches(version))
+    }
+
+    /// Whether the manifest of a locked selection declares another version
+    /// than the lock records, read from its install after verifying (and if
+    /// need be fetching) it against the lock's tree hash, as a locked build
+    /// would. One that cannot be installed is not known to be stale.
+    fn locked_version_is_stale(
+        &mut self,
+        package: &str,
+        url: &str,
+        entry: &LockPackage,
+        locked: &lines::Locked,
+    ) -> bool {
+        let Some(tree_hash) = entry.tree_hash.as_deref() else {
+            return false;
+        };
+        if self
+            .ensure_locked_install(
+                package,
+                url,
+                locked.revision,
+                entry.tag.as_deref(),
+                tree_hash,
+            )
+            .is_err()
+        {
+            return false;
+        }
+        installed_path(package, locked.revision)
+            .ok()
+            .and_then(|path| std::fs::read_to_string(path.join(MANIFEST_FILE)).ok())
+            .and_then(|text| manifest_version(&text).ok())
+            .is_some_and(|version| version != locked.version)
+    }
+
+    /// The entry in `locked` that `request`'s lock edge still selects.
+    fn replay(&self, request: &PendingRequest<'a>, locked: &[LockPackage]) -> Option<usize> {
+        let edge = self.lock_edge(request)?;
+        let index = locked.iter().position(|entry| entry.node == edge.node)?;
+        let entry = &locked[index];
+        let SourceSpec::Git { refspec, .. } = &request.udep.source else {
+            return None;
+        };
+        let holds = match refspec {
+            RefSpec::Version(req) => {
+                let version = semver::Version::parse(entry.version.as_deref()?).ok()?;
+                let release = entry.source_type == LockSourceType::Index
+                    || (entry
+                        .requests
+                        .iter()
+                        .any(|locked| locked.starts_with("version:"))
+                        && entry
+                            .tag
+                            .as_deref()
+                            .and_then(git::parse_tag_version)
+                            .as_ref()
+                            == Some(&version));
+                release && req.matches(&version)
             }
-            self.lock_cache()?;
-            let store = git::open_store(&name)?;
-            let version_reqs: Vec<_> = requests
-                .iter()
-                .filter_map(|request| match &request.refspec {
-                    RefSpec::Version(req) => Some(req.clone()),
-                    _ => None,
+            RefSpec::Commit(commit) => {
+                edge.request == refspec.request_string().as_str()
+                    && entry
+                        .revision
+                        .as_deref()
+                        .and_then(|r| git2::Oid::from_str(r).ok())
+                        == git2::Oid::from_str(commit).ok()
+            }
+            fixed => edge.request == fixed.request_string().as_str(),
+        };
+        holds.then_some(index)
+    }
+
+    /// Places every request for `name` on a line, resolves each line to one
+    /// selection, and records the results in `pass`.
+    fn place_package(
+        &mut self,
+        name: &PackageIdentifier,
+        pending: &[PendingRequest<'a>],
+        path: Option<RPkg<'a>>,
+        pass: &mut Pass<'a>,
+    ) -> Result<(), String> {
+        let package = name.0.clone();
+        let url = self.fetch_url(name)?;
+        let path_version = path.map(|path| path.version.clone());
+        let covered = |line: Line| match &path_version {
+            Some(None) => true,
+            Some(Some(version)) => Line::of(version) == line,
+            None => false,
+        };
+        let locked_entries = self.locked_entries(&package, &url);
+        let locked: Vec<lines::Locked> = locked_entries
+            .iter()
+            .filter_map(|entry| {
+                Some(lines::Locked {
+                    revision: git2::Oid::from_str(
+                        entry.revision.as_deref().filter(|r| valid_revision(r))?,
+                    )
+                    .ok()?,
+                    version: entry
+                        .version
+                        .as_deref()
+                        .and_then(|v| semver::Version::parse(v).ok()),
                 })
+            })
+            .collect();
+        // Entries whose revision did not parse are never replayed.
+        let locked_entries: Vec<LockPackage> = locked_entries
+            .into_iter()
+            .filter(|entry| {
+                entry
+                    .revision
+                    .as_deref()
+                    .is_some_and(|r| valid_revision(r) && git2::Oid::from_str(r).is_ok())
+            })
+            .collect();
+
+        // Lock replay: each line holds at most one locked revision.
+        let mut replayed: Vec<Option<usize>> = pending
+            .iter()
+            .map(|request| {
+                self.replay(request, &locked_entries)
+                    .filter(|&entry| !covered(Line::of_optional(locked[entry].version.as_ref())))
+            })
+            .collect();
+        let mut per_line = FxHashMap::<Line, usize>::default();
+        let mut split = FxHashSet::<Line>::default();
+        for entry in replayed.iter().flatten() {
+            let line = Line::of_optional(locked[*entry].version.as_ref());
+            if *per_line.entry(line).or_insert(*entry) != *entry {
+                split.insert(line);
+            }
+        }
+        for entry in &mut replayed {
+            if entry.is_some_and(|e| split.contains(&Line::of_optional(locked[e].version.as_ref())))
+            {
+                *entry = None;
+            }
+        }
+
+        let refspec = |request: &PendingRequest<'a>| match &request.udep.source {
+            SourceSpec::Git { refspec, .. } => refspec.clone(),
+            SourceSpec::Path { .. } => unreachable!("path requests are not placed"),
+        };
+        // Requests whose edge selects the root's path override replay too.
+        let held_by_path: Vec<bool> = pending
+            .iter()
+            .map(|request| path.is_some_and(|path| self.replays_to_path(request, path)))
+            .collect();
+        let missed = |index: usize| replayed[index].is_none() && !held_by_path[index];
+        let fresh = (0..pending.len()).any(missed);
+        // Under --locked (or CI) a lock miss fails before anything is
+        // fetched; the drift check would reject the result anyway.
+        if fresh && self.options.strict_mode() {
+            let missed: Vec<String> = (0..pending.len())
+                .filter(|&index| missed(index))
+                .map(|index| format!("'{}'", refspec(&pending[index]).request_string()))
                 .collect();
-            let published = if version_reqs.is_empty() {
-                None
-            } else {
-                self.index_versions(&key.package)?
+            return Err(format!(
+                "the lockfile has no entry for '{}' that matches {}; run without --locked (or with --update-lock) to refresh it",
+                package,
+                missed.join(", ")
+            ));
+        }
+
+        // Fixed selections first: their lines decide whether the releases
+        // are needed at all.
+        let mut fixed_info = FxHashMap::<git2::Oid, FixedInfo>::default();
+        let mut missing_refs = Vec::new();
+        let mut fixed_at: Vec<Option<(git2::Oid, Option<semver::Version>)>> =
+            vec![None; pending.len()];
+        for (index, request) in pending.iter().enumerate() {
+            match (refspec(request), replayed[index]) {
+                (RefSpec::Version(_), _) => {}
+                (fixed, Some(entry)) => {
+                    let lines::Locked { revision, version } = locked[entry].clone();
+                    let selector_tag = match &fixed {
+                        RefSpec::Tag(tag) => Some(tag.to_string()),
+                        _ => None,
+                    };
+                    // The lock's tag only helps fetch the commit; it is
+                    // recorded again only if the commit is still a release.
+                    let routes = selector_tag
+                        .iter()
+                        .chain(locked_entries[entry].tag.iter())
+                        .map(|tag| Route::Ref(format!("refs/tags/{tag}")))
+                        .collect();
+                    merge_fixed(
+                        &mut fixed_info,
+                        revision,
+                        FixedInfo {
+                            tag: selector_tag,
+                            routes,
+                            release: None,
+                        },
+                    );
+                    fixed_at[index] = Some((revision, version));
+                }
+                (fixed, None) => match self.fixed_want(name, &url, &fixed)? {
+                    Ok((revision, version, info)) => {
+                        merge_fixed(&mut fixed_info, revision, info);
+                        fixed_at[index] = Some((revision, version));
+                    }
+                    // A ref the remote does not have is a provisional
+                    // conflict: its parent may yet be displaced.
+                    Err(message) => {
+                        missing_refs.push(format!("cannot resolve '{package}': {message}"))
+                    }
+                },
+            }
+        }
+
+        // The releases are needed for a fresh SemVer request, or for a fresh
+        // fixed selection on a line a SemVer request replays to, which then
+        // needs a release.
+        let is_version = |index: usize| matches!(refspec(&pending[index]), RefSpec::Version(_));
+        let semver_lines: FxHashSet<Line> = (0..pending.len())
+            .filter(|&index| is_version(index))
+            .filter_map(|index| replayed[index])
+            .map(|entry| Line::of_optional(locked[entry].version.as_ref()))
+            .collect();
+        let fresh_fixed =
+            (0..pending.len()).any(|index| !is_version(index) && replayed[index].is_none());
+        let needs_releases = (0..pending.len()).any(|index| missed(index) && is_version(index))
+            || (0..pending.len()).any(|index| {
+                replayed[index].is_none()
+                    && fixed_at[index].as_ref().is_some_and(|(_, version)| {
+                        semver_lines.contains(&Line::of_optional(version.as_ref()))
+                    })
+            });
+        // With a root path dependency, placement is first tried with only
+        // its version: when every request fits its line, the releases would
+        // not change the result, and the package needs no network. That
+        // holds only while no other line can be occupied without a fresh
+        // request, so the lock must hold no other line of the package.
+        let path_first = path_version.is_some()
+            && !fresh_fixed
+            && locked
+                .iter()
+                .all(|entry| covered(Line::of_optional(entry.version.as_ref())));
+        let mut releases = Releases::default();
+        if needs_releases && !path_first {
+            self.lock_cache()?;
+            releases = self.releases(name, &url)?;
+        }
+
+        // Whether a fixed selection is a release is decided by the current
+        // releases, never by the lock. (Path-first placement has no fixed
+        // selections, so its later listing changes no flag here.)
+        let mut requests = Vec::with_capacity(pending.len());
+        for (index, request) in pending.iter().enumerate() {
+            let refspec = refspec(request);
+            let text = format!(
+                "'{}' requires '{}' {}",
+                request.parent.package.0,
+                package,
+                refspec.request_string()
+            );
+            let want = match (&refspec, fixed_at[index].clone()) {
+                (RefSpec::Version(req), _) => lines::Want::Release(req.clone()),
+                (_, Some((revision, version))) => {
+                    let release = releases.release_of(revision, version.as_ref());
+                    if let (Some(release), Some(info)) = (release, fixed_info.get_mut(&revision)) {
+                        info.release = Some(release.into());
+                    }
+                    lines::Want::Fixed {
+                        revision,
+                        version,
+                        release: release.is_some(),
+                    }
+                }
+                // Its ref is missing; it is not placed.
+                (_, None) => continue,
             };
-            if let Some(listing) = published {
-                // Tag, branch and commit requests resolve through Git first;
-                // the version is then the highest release published from
-                // the commit they agree on.
-                let mut fixed: Option<(git2::Oid, String)> = None;
-                for request in requests {
-                    if matches!(request.refspec, RefSpec::Version(_)) {
+            requests.push(lines::Request {
+                key: index,
+                text,
+                want,
+                replayed: replayed[index],
+                held_by_path: held_by_path[index],
+            });
+        }
+
+        let mut input = lines::Input {
+            requests,
+            candidates: releases
+                .candidates
+                .iter()
+                .map(|release| release.candidate.clone())
+                .collect(),
+            locked: locked.clone(),
+            path: path_version
+                .clone()
+                .map(|version| lines::Override { version }),
+        };
+        let mut placement = lines::place(&input);
+        let placed_all = placement.requests.iter().all(|(_, placed)| placed.is_ok())
+            && !placement
+                .lines
+                .values()
+                .any(|outcome| matches!(outcome, lines::Outcome::Conflict(_)));
+        if path_first && needs_releases && !placed_all {
+            self.lock_cache()?;
+            releases = self.releases(name, &url)?;
+            input.candidates = releases
+                .candidates
+                .iter()
+                .map(|release| release.candidate.clone())
+                .collect();
+            placement = lines::place(&input);
+        }
+
+        // A line that conflicts while holding a replayed lock entry whose
+        // recorded version its manifest contradicts is a lock miss for that
+        // entry: it sat on the wrong line, so the package resolves again
+        // without it. A correct entry stays locked; the conflict is then
+        // provisional, like any other.
+        if !self.options.strict_mode() {
+            let mut unlocked_any = false;
+            for (line, outcome) in &placement.lines {
+                if !matches!(outcome, lines::Outcome::Conflict(_)) {
+                    continue;
+                }
+                for (index, placed) in &placement.requests {
+                    if placed.as_ref().ok() == Some(line)
+                        && let Some(entry) = replayed[*index]
+                        && self.locked_version_is_stale(
+                            &package,
+                            &url,
+                            &locked_entries[entry],
+                            &locked[entry],
+                        )
+                    {
+                        unlocked_any |= self.unlocked.insert(locked_entries[entry].node.clone());
+                    }
+                }
+            }
+            if unlocked_any {
+                return self.place_package(name, pending, path, pass);
+            }
+        }
+        pass.conflicts.extend(missing_refs);
+
+        let mut selected = BTreeMap::<Line, RPkg<'a>>::new();
+        for (line, outcome) in &placement.lines {
+            let on_line: Vec<String> = placement
+                .requests
+                .iter()
+                .filter(|(_, placed)| placed.as_ref().ok() == Some(line))
+                .map(|(index, _)| refspec(&pending[*index]).request_string().to_string())
+                .collect();
+            let chosen = match outcome {
+                lines::Outcome::Conflict(message) => {
+                    pass.conflicts
+                        .push(format!("cannot resolve '{package}': {message}"));
+                    continue;
+                }
+                lines::Outcome::Path => {
+                    selected.insert(*line, path.expect("a path outcome has a path"));
+                    continue;
+                }
+                lines::Outcome::Locked(index) => {
+                    let revision = locked[*index].revision;
+                    let entry = &locked_entries[*index];
+                    Chosen {
+                        revision,
+                        tag: entry.tag.clone(),
+                        index_entry: None,
+                        locked_hash: entry.tree_hash.clone(),
+                        indexed: entry.source_type == LockSourceType::Index,
+                        routes: Vec::new(),
+                        release_version: None,
+                        locked: Some((entry.node.clone(), locked[*index].version.clone())),
+                    }
+                }
+                lines::Outcome::Fixed { revision, release } => {
+                    let info = fixed_info.get(revision).cloned().unwrap_or_default();
+                    // Only a selection placed as a release is recorded as
+                    // one, and its release tag is then checked like any
+                    // release's; otherwise only the selector's own tag is.
+                    match info.release.filter(|_| *release) {
+                        Some(release) => {
+                            let mut routes = info.routes;
+                            routes.insert(0, Route::Ref(format!("refs/tags/{}", release.tag)));
+                            Chosen {
+                                revision: *revision,
+                                tag: Some(release.tag),
+                                indexed: release.entry.is_some(),
+                                index_entry: release.entry,
+                                locked_hash: None,
+                                routes,
+                                release_version: Some(release.version),
+                                locked: None,
+                            }
+                        }
+                        None => Chosen {
+                            revision: *revision,
+                            tag: info.tag,
+                            indexed: false,
+                            index_entry: None,
+                            locked_hash: None,
+                            routes: info.routes,
+                            release_version: None,
+                            locked: None,
+                        },
+                    }
+                }
+                lines::Outcome::Candidate(index) => {
+                    let release = &releases.candidates[*index];
+                    if let Some(note) = &release.ambiguous {
+                        pass.conflicts
+                            .push(format!("cannot resolve '{package}': {note}"));
                         continue;
                     }
-                    let refs = self.remote_refs(&key.package, &store, &url)?;
-                    let candidate = select_fixed(refs, &request.refspec).map_err(|err| {
-                        format!(
-                            "failed to resolve selector '{}' for '{}' from '{}': {}",
-                            request.requested, name, git::redact(&url), err
-                        )
-                    })?;
-                    match &fixed {
-                        Some((revision, first)) if *revision != candidate.revision => {
-                            return Err(format!(
-                                "conflicting requests for '{}': '{}' is {}, but '{}' is {}",
-                                name, first, revision, request.requested, candidate.revision
+                    if let Some(listing) = &releases.listing {
+                        let reqs = release_reqs(&placement, pending, *line);
+                        if let Some(note) = newer_unbuildable(
+                            listing,
+                            &reqs,
+                            *line,
+                            &release.candidate.version,
+                            &package,
+                        ) {
+                            self.taro_notes
+                                .insert((package.clone(), release.candidate.revision), note);
+                        }
+                    }
+                    Chosen {
+                        revision: release.candidate.revision,
+                        tag: Some(release.tag.clone()),
+                        indexed: release.entry.is_some(),
+                        index_entry: release.entry.clone(),
+                        locked_hash: None,
+                        routes: vec![Route::Ref(format!("refs/tags/{}", release.tag))],
+                        release_version: Some(release.candidate.version.clone()),
+                        locked: None,
+                    }
+                }
+            };
+            let locked_node = chosen.locked.as_ref().map(|(node, _)| node.clone());
+            match self.materialize(name, &url, chosen)? {
+                Some(selection) => {
+                    selected.insert(*line, selection);
+                    pass.group_requests
+                        .entry(selection)
+                        .or_default()
+                        .extend(on_line);
+                }
+                None => {
+                    // A locked selection that can no longer be used is a lock
+                    // miss for that entry alone: the package resolves again
+                    // without it, unless the lock may not change.
+                    let node = locked_node.expect("only locked selections are refused");
+                    if self.options.strict_mode() || !self.unlocked.insert(node) {
+                        return Err(format!(
+                            "the locked selection of '{package}' cannot be used"
+                        ));
+                    }
+                    return self.place_package(name, pending, path, pass);
+                }
+            }
+        }
+
+        for (index, placed) in &placement.requests {
+            let request = &pending[*index];
+            match placed {
+                Ok(line) => {
+                    if let Some(selection) = selected.get(line) {
+                        pass.edges
+                            .insert((request.parent, request.alias.clone()), *selection);
+                        let refspec = refspec(request);
+                        let published = matches!(
+                            (&refspec, &selection.source),
+                            (
+                                RefSpec::Version(_),
+                                ResolvedSource::Git { indexed: true, .. }
+                            )
+                        );
+                        let local = matches!(selection.source, ResolvedSource::Path { .. });
+                        if refspec.is_mutable() && !published && !local {
+                            self.warn_once(format!(
+                                "dependency '{}' uses mutable selector '{}'",
+                                package,
+                                refspec.request_string()
                             ));
                         }
-                        Some(_) => {}
-                        None => fixed = Some((candidate.revision, request.requested.to_string())),
                     }
                 }
-                let selected =
-                    index::select(&listing, &version_reqs, fixed.map(|(revision, _)| revision))
-                        .map_err(|e| format!("'{}': {} in the package index", name, e))?;
-                let entry = selected.entry.clone();
-                match selected.skipped_note(&name) {
-                    Some(note) => {
-                        self.taro_notes.insert(name.clone(), (entry.revision()?, note));
-                    }
-                    None => {
-                        self.taro_notes.remove(&name);
-                    }
+                Err(message) => {
+                    // Name the Taro version when only releases this Taro
+                    // cannot build would satisfy the request.
+                    let message = match (&releases.listing, refspec(request)) {
+                        (Some(listing), RefSpec::Version(req)) => {
+                            index::select(listing, &[req], None)
+                                .err()
+                                .unwrap_or_else(|| message.clone())
+                        }
+                        _ => message.clone(),
+                    };
+                    pass.conflicts
+                        .push(format!("cannot resolve '{package}': {message}"))
                 }
-                let revision = entry.revision()?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The releases `name` may be selected from: buildable, non-yanked index
+    /// versions for an indexed package, SemVer tags otherwise.
+    fn releases(&mut self, name: &PackageIdentifier, url: &str) -> Result<Releases, String> {
+        let package = name.0.clone();
+        if let Some(listing) = self.index_versions(name)? {
+            let mut candidates = Vec::new();
+            for entry in listing
+                .entries
+                .iter()
+                .filter(|entry| !entry.yanked && entry.buildable())
+            {
+                candidates.push(Release {
+                    candidate: lines::Candidate {
+                        version: entry.version()?,
+                        revision: entry.revision()?,
+                    },
+                    tag: entry.tag.clone(),
+                    entry: Some(entry.clone()),
+                    ambiguous: None,
+                });
+            }
+            return Ok(Releases {
+                candidates,
+                listing: Some(listing),
+            });
+        }
+        let left_index = index::indexable(&package)
+            && self.lockfile.as_ref().is_some_and(|lock| {
+                lock.package.iter().any(|entry| {
+                    entry.source_type == LockSourceType::Index && entry.name == package.as_str()
+                })
+            });
+        if left_index {
+            self.warn_once(format!(
+                "'{}' is no longer in the package index; it now resolves through Git",
+                package
+            ));
+        }
+        let store = git::open_store(&package)?;
+        let refs = self.remote_refs(name, &store, url)?;
+        // `1.2.0` and `v1.2.0` name the same version, so they must point at
+        // the same commit.
+        let mut by_version = BTreeMap::<semver::Version, Vec<(String, git2::Oid)>>::new();
+        for (tag, &commit) in &refs.tags {
+            if let Some(version) = git::parse_tag_version(tag) {
+                by_version
+                    .entry(version)
+                    .or_default()
+                    .push((tag.clone(), commit));
+            }
+        }
+        let candidates = by_version
+            .into_iter()
+            .map(|(version, mut tags)| {
+                tags.sort();
+                let (tag, revision) = tags.last().cloned().expect("at least one tag");
+                let ambiguous = tags.iter().find(|(_, commit)| *commit != revision).map(|(other, _)| {
+                    format!("tags `{other}` and `{tag}` name the same version but point at different commits")
+                });
+                Release {
+                    candidate: lines::Candidate { version, revision },
+                    tag,
+                    entry: None,
+                    ambiguous,
+                }
+            })
+            .collect();
+        Ok(Releases {
+            candidates,
+            listing: None,
+        })
+    }
+
+    /// Resolves a tag, branch, commit or default branch request through Git,
+    /// to its commit and the version its manifest declares.
+    fn fixed_want(
+        &mut self,
+        name: &PackageIdentifier,
+        url: &str,
+        refspec: &RefSpec,
+    ) -> Result<Result<(git2::Oid, Option<semver::Version>, FixedInfo), String>, String> {
+        let package = name.0.clone();
+        self.lock_cache()?;
+        let store = git::open_store(&package)?;
+        let refs = self.remote_refs(name, &store, url)?;
+        let selection = match select_fixed(refs, refspec) {
+            Ok(selection) => selection,
+            Err(err) => {
+                return Ok(Err(format!(
+                    "failed to resolve selector '{}' for '{}' from '{}': {}",
+                    refspec.request_string(),
+                    package,
+                    git::redact(url),
+                    err
+                )));
+            }
+        };
+        let mut routes = selection.routes.clone();
+        if !routes.iter().any(|route| matches!(route, Route::Commit)) {
+            routes.push(Route::Commit);
+        }
+        git::fetch_commit(&store, url, selection.revision, &routes)?;
+        let text =
+            tree::read_text(&store, selection.revision, MANIFEST_FILE)?.ok_or_else(|| {
+                format!(
+                    "'{}' at {} has no {}",
+                    git::redact(url),
+                    selection.revision,
+                    MANIFEST_FILE
+                )
+            })?;
+        let version = manifest_version(&text).map_err(|e| {
+            format!(
+                "the manifest of '{}' at {} is invalid: {}",
+                package, selection.revision, e
+            )
+        })?;
+        let info = FixedInfo {
+            tag: selection.tag.clone(),
+            routes,
+            release: None,
+        };
+        Ok(Ok((selection.revision, version, info)))
+    }
+
+    /// Fetches and checks the chosen revision, returning its selection, or
+    /// `None` for a locked revision that can no longer be used: this Taro
+    /// cannot build it, or its manifest is not the version the lock says.
+    fn materialize(
+        &mut self,
+        name: &PackageIdentifier,
+        url: &str,
+        chosen: Chosen,
+    ) -> Result<Option<RPkg<'a>>, String> {
+        let package = name.0.clone();
+        let key = (
+            package.clone(),
+            chosen.revision,
+            chosen.tag.clone(),
+            chosen.indexed,
+            chosen.locked_hash.clone(),
+            chosen.release_version.clone(),
+            chosen.locked.as_ref().map(|(_, version)| version.clone()),
+        );
+        if let Some(selection) = self.materialized.get(&key) {
+            return Ok(Some(*selection));
+        }
+        let revision = chosen.revision;
+        if let Some(tree_hash) = &chosen.locked_hash {
+            self.ensure_locked_install(&package, url, revision, chosen.tag.as_deref(), tree_hash)?;
+        } else {
+            self.lock_cache()?;
+            let store = git::open_store(&package)?;
+            if let Some(entry) = &chosen.index_entry {
                 // The release tag must still point at the indexed commit, even
                 // when the store already has it: this rejects a moved tag, and
                 // a commit served from another repository in the same fork
                 // network. The fetch checks the tag again.
-                match self.remote_refs(&key.package, &store, &url)?.tags.get(&entry.tag) {
+                match self.remote_refs(name, &store, url)?.tags.get(&entry.tag) {
                     Some(tagged) if *tagged == revision => {}
                     Some(tagged) => {
                         return Err(format!(
                             "the tag `{}` of '{}' now points at {}, not {} as published in the package index",
-                            entry.tag, name, tagged, revision
+                            entry.tag, package, tagged, revision
                         ));
                     }
                     None => {
                         return Err(format!(
                             "'{}' no longer has the tag `{}` that version {} was published from",
-                            name, entry.tag, entry.version
+                            package, entry.tag, entry.version
                         ));
                     }
                 }
                 let release_tag = Route::Ref(format!("refs/tags/{}", entry.tag));
-                git::fetch_commit(&store, &url, revision, &[release_tag])?;
+                git::fetch_commit(&store, url, revision, &[release_tag])?;
                 let tree_hash = tree::hash_commit(&store, revision)?;
                 if tree_hash != entry.tree_hash {
                     return Err(format!(
                         "'{}' {} does not match the package index (its tree hash is '{}', the index says '{}')",
-                        name, entry.version, tree_hash, entry.tree_hash
+                        package, entry.version, tree_hash, entry.tree_hash
                     ));
                 }
-                let tag = EcoString::from(entry.tag.as_str());
-                index_entry = Some(entry);
-                (revision, Some(tag), None, true)
             } else {
-                let left_index = !version_reqs.is_empty()
-                    && index::indexable(&name)
-                    && self.lockfile.as_ref().is_some_and(|lock| {
-                        lock.package.iter().any(|entry| {
-                            entry.source_type == LockSourceType::Index && entry.name == name.as_str()
-                        })
-                    });
-                if left_index {
-                    self.warn_once(format!(
-                        "'{}' is no longer in the package index; it now resolves through Git",
-                        name
-                    ));
+                let mut routes = chosen.routes.clone();
+                if !routes.iter().any(|route| matches!(route, Route::Commit)) {
+                    routes.push(Route::Commit);
                 }
-                let refs = self.remote_refs(&key.package, &store, &url)?;
-                let selection = select_revision(refs, key, &url, requests)?;
-                git::fetch_commit(&store, &url, selection.revision, &selection.routes)?;
-                (selection.revision, selection.tag.map(EcoString::from), None, false)
+                git::fetch_commit(&store, url, revision, &routes)?;
             }
-        };
+        }
 
         // A fresh selection is read from Git objects; a locked one from its
         // verified install.
-        let destination = installed_path(&name, revision)?;
-        let manifest_text = if locked_hash.is_some() {
+        let destination = installed_path(&package, revision)?;
+        let manifest_text = if chosen.locked_hash.is_some() {
             let path = destination.join(MANIFEST_FILE);
             std::fs::read_to_string(&path)
                 .map_err(|e| format!("failed to read '{}': {}", path.display(), e))?
         } else {
-            let store = git::open_store(&name)?;
+            let store = git::open_store(&package)?;
             tree::read_text(&store, revision, MANIFEST_FILE)?.ok_or_else(|| {
-                format!("'{}' at {} has no {}", git::redact(&url), revision, MANIFEST_FILE)
+                format!(
+                    "'{}' at {} has no {}",
+                    git::redact(url),
+                    revision,
+                    MANIFEST_FILE
+                )
             })?
         };
         // The Taro version is read before the rest of the manifest, so a
@@ -686,92 +1644,126 @@ impl<'a> Actor<'a> {
         // one is an error, never a reason to resolve again.
         let declared = read_declared(&manifest_text)
             .map_err(|e| {
-                let mut message =
-                    format!("the manifest of '{}' at {} is invalid: {}", name, revision, e);
-                if locked_hash.is_some() {
+                let mut message = format!(
+                    "the manifest of '{}' at {} is invalid: {}",
+                    package, revision, e
+                );
+                if chosen.locked_hash.is_some() {
                     message.push_str("; `--update-lock` resolves it again");
                 }
                 message
             })?
             .taro;
-        if let Some(entry) = &index_entry {
+        if let Some(entry) = &chosen.index_entry {
             // Compared by meaning: a missing `taro` is 0.1.0 on either side,
             // so lines written before the field existed still match.
-            if toolchain::declared(declared.as_ref()) != toolchain::declared(entry.taro()?.as_ref()) {
+            if toolchain::declared(declared.as_ref()) != toolchain::declared(entry.taro()?.as_ref())
+            {
                 return Err(format!(
                     "the Taro version in the manifest of '{}' {} differs from its package index entry",
-                    name, entry.version
+                    package, entry.version
                 ));
             }
         }
         if !toolchain::buildable(declared.as_ref()) {
-            // A locked selection this Taro cannot build is a lock miss: the
-            // package resolves again, unless the lock may not change.
-            if locked_hash.is_some()
-                && !self.options.strict_mode()
-                && self.unlocked.insert(name.clone())
-            {
-                return self.resolve_git_group(key, requests);
+            if chosen.locked_hash.is_some() && !self.options.strict_mode() {
+                return Ok(None);
             }
-            toolchain::check(&name, declared.as_ref())?;
+            toolchain::check(&package, declared.as_ref())?;
         }
         let manifest = toml::from_str::<Manifest>(&manifest_text).map_err(|e| {
-            format!("failed to parse the manifest of '{}' at {}: {}", name, revision, e)
+            format!(
+                "failed to parse the manifest of '{}' at {}: {}",
+                package, revision, e
+            )
         })?;
-        if let Some(entry) = &index_entry {
+        if let Some(entry) = &chosen.index_entry {
             if manifest.package.version.as_ref() != Some(&entry.version()?) {
                 return Err(format!(
                     "the manifest of '{}' at {} is not version {}, as the package index says",
-                    name, revision, entry.version
+                    package, revision, entry.version
                 ));
             }
             let published = index::manifest_dependencies(&manifest).map_err(|e| {
-                format!("'{}' {} is not a valid indexed release: {}", name, entry.version, e)
+                format!(
+                    "'{}' {} is not a valid indexed release: {}",
+                    package, entry.version, e
+                )
             })?;
             if !index::same_dependencies(&published, &entry.deps) {
                 return Err(format!(
                     "the dependencies in the manifest of '{}' {} differ from its package index entry",
-                    name, entry.version
+                    package, entry.version
                 ));
             }
+        } else if let Some(version) = &chosen.release_version
+            && manifest.package.version.as_ref() != Some(version)
+        {
+            // A release is the commit its tag names, and that commit's
+            // manifest says which version it is.
+            let found = manifest
+                .package
+                .version
+                .as_ref()
+                .map_or_else(|| "no version".to_string(), |v| format!("version {v}"));
+            return Err(format!(
+                "'{}' tags {} as `{}`, but its manifest declares {}",
+                package,
+                revision,
+                chosen.tag.as_deref().unwrap_or_default(),
+                found
+            ));
+        }
+        if let Some((_, locked_version)) = &chosen.locked
+            && manifest.package.version != *locked_version
+        {
+            // A stale or edited lock entry is a lock miss.
+            if !self.options.strict_mode() {
+                return Ok(None);
+            }
+            return Err(format!(
+                "the lockfile says '{}' at {} is version {}, but its manifest declares {}; run without --locked (or with --update-lock) to refresh it",
+                package,
+                revision,
+                locked_version
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), ToString::to_string),
+                manifest
+                    .package
+                    .version
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), ToString::to_string),
+            ));
         }
         let manifest = manifest.normalize(&destination, &DiskSources)?;
-        if manifest.path != key.package {
+        if manifest.path != *name {
             return Err(format!(
                 "'{}' at {} is the package '{}', not '{}'",
-                git::redact(&url), revision, manifest.path.0, name
+                git::redact(url),
+                revision,
+                manifest.path.0,
+                package
             ));
         }
 
-        for request in requests {
-            // Published versions never change, so a version requirement on
-            // an indexed package is not mutable; Git tags and branches are.
-            let published = indexed && matches!(request.refspec, RefSpec::Version(_));
-            if request.refspec.is_mutable() && !published {
-                self.warn_once(format!(
-                    "dependency '{}' uses mutable selector '{}'",
-                    key.package.0, request.requested
-                ));
-            }
-        }
-
-        let dependency = self.intern_rdep(ResolvedPackage {
-            package: key.package.clone(),
+        let selection = self.intern_rdep(ResolvedPackage {
+            package: name.clone(),
+            version: manifest.version.clone(),
             source: ResolvedSource::Git {
-                url,
+                url: url.into(),
                 revision,
-                tag,
-                indexed,
-                requests: request_strings.into_iter().map(EcoString::from).collect(),
+                tag: chosen.tag.map(EcoString::from),
+                indexed: chosen.indexed,
             },
             kind: manifest.kind,
             no_std_prelude: manifest.no_std_prelude,
         });
-        if let Some(hash) = locked_hash {
-            self.installed_tree_hashes.insert(dependency, hash);
+        if let Some(hash) = chosen.locked_hash {
+            self.installed_tree_hashes.insert(selection, hash);
         }
-
-        Ok((dependency, manifest))
+        self.package_manifests.entry(selection).or_insert(manifest);
+        self.materialized.insert(key, selection);
+        Ok(Some(selection))
     }
 
     /// The remote's refs, listed once per sync.
@@ -964,14 +1956,12 @@ impl<'a> Actor<'a> {
     fn cache_package_resolution_map(&mut self) {
         for (&package, unresolved) in &self.package_dependencies {
             let mut resolved = FxHashMap::default();
-            for (name, dependency) in unresolved {
-                let Some(&dependency_resolution) = self.resolution_map.get(&dependency) else {
+            for (alias, _) in unresolved {
+                let Some(&selection) = self.edges.get(&(package, alias.clone())) else {
                     unreachable!("expected dependency resolution")
                 };
-
-                resolved.insert(name.clone(), dependency_resolution);
+                resolved.insert(alias.clone(), selection);
             }
-
             self.resolved_package_dependencies.insert(package, resolved);
         }
     }
@@ -997,6 +1987,19 @@ impl<'a> Actor<'a> {
                 ReportedError
             })?;
         packages.sort_unstable_by(|left, right| left.0.cmp(&right.0));
+        // The compiler tells packages apart by identifier alone.
+        let mut identifiers = FxHashMap::default();
+        for ((_, identifier), package) in &packages {
+            if let Some(other) = identifiers.insert(identifier.clone(), *package)
+                && other != *package
+            {
+                eprintln!(
+                    "error: '{}' and '{}' would share the identifier '{}'",
+                    other.package.0, package.package.0, identifier
+                );
+                return Err(ReportedError);
+            }
+        }
         for (_, package) in &packages {
             nodes.insert(*package, graph.add_node(package.as_ref().clone()));
         }
@@ -1040,7 +2043,6 @@ impl<'a> Actor<'a> {
         }
     }
 
-
     fn build_lockfile(&self) -> Result<LockFile, String> {
         let root = self
             .root_package
@@ -1056,36 +2058,62 @@ impl<'a> Actor<'a> {
         selections.sort_by(|a, b| a.package.0.cmp(&b.package.0));
 
         let mut node_map = FxHashMap::default();
+        let mut owners = FxHashMap::<String, RPkg<'a>>::default();
         for selection in &selections {
             let node = lockfile::node_from_resolved(selection.as_ref(), &lock_dir)?;
+            if let Some(other) = owners.insert(node.clone(), *selection)
+                && other.source != selection.source
+            {
+                return Err(format!(
+                    "'{}' and '{}' would share the lock node '{node}'",
+                    other.package.0, selection.package.0
+                ));
+            }
             node_map.insert(*selection, node);
         }
 
+        // The edges of `package`, with the request each alias makes.
+        let edges_of = |package: RPkg<'a>| -> Result<BTreeMap<String, LockEdge>, String> {
+            let mut deps = BTreeMap::new();
+            for (alias, udep) in self
+                .package_dependencies
+                .get(&package)
+                .into_iter()
+                .flatten()
+            {
+                let Some(dependency) = self.edges.get(&(package, alias.clone())) else {
+                    continue;
+                };
+                if *dependency == root {
+                    continue;
+                }
+                let node = node_map.get(dependency).ok_or_else(|| {
+                    format!("missing node id for dependency '{}'", dependency.package.0)
+                })?;
+                let request = match &udep.source {
+                    SourceSpec::Path { .. } => "path".to_string(),
+                    SourceSpec::Git { refspec, .. } => refspec.request_string().to_string(),
+                };
+                deps.insert(
+                    alias.to_string(),
+                    LockEdge {
+                        node: node.clone(),
+                        request,
+                    },
+                );
+            }
+            Ok(deps)
+        };
+
         let mut output = LockFile::new();
+        output.root.deps = edges_of(root)?;
         for selection in selections {
             let node = node_map
                 .get(&selection)
                 .cloned()
                 .ok_or_else(|| format!("missing node id for '{}'", selection.package.0))?;
-
-            let mut deps = BTreeMap::new();
-            if let Some(dependency_map) = self.resolved_package_dependencies.get(&selection) {
-                let mut sorted_deps: Vec<_> = dependency_map.iter().collect();
-                sorted_deps.sort_by(|(a, _), (b, _)| a.cmp(b));
-
-                for (alias, dependency) in sorted_deps {
-                    if *dependency == root {
-                        continue;
-                    }
-                    let dep_node = node_map.get(dependency).ok_or_else(|| {
-                        format!(
-                            "missing node id for transitive dependency '{}'",
-                            dependency.package.0
-                        )
-                    })?;
-                    deps.insert(alias.to_string(), dep_node.clone());
-                }
-            }
+            let deps = edges_of(selection)?;
+            let version = selection.version.as_ref().map(ToString::to_string);
 
             let package = match &selection.source {
                 ResolvedSource::Path { abs } => LockPackage {
@@ -1099,7 +2127,7 @@ impl<'a> Actor<'a> {
                     requests: vec!["path".into()],
                     revision: None,
                     tag: None,
-                    version: None,
+                    version,
                     tree_hash: None,
                     deps,
                 },
@@ -1108,7 +2136,6 @@ impl<'a> Actor<'a> {
                     revision,
                     tag,
                     indexed,
-                    requests,
                 } => {
                     let tree_hash = self
                         .installed_tree_hashes
@@ -1133,13 +2160,14 @@ impl<'a> Actor<'a> {
                         },
                         url: Some(url.to_string()),
                         path: None,
-                        requests: requests.iter().map(ToString::to_string).collect(),
+                        requests: self
+                            .group_requests
+                            .get(&selection)
+                            .cloned()
+                            .unwrap_or_default(),
                         revision: Some(revision.to_string()),
                         tag: tag.as_ref().map(ToString::to_string),
-                        version: tag
-                            .as_deref()
-                            .and_then(git::parse_tag_version)
-                            .map(|version| version.to_string()),
+                        version,
                         tree_hash: Some(tree_hash),
                         deps,
                     }
@@ -1153,18 +2181,7 @@ impl<'a> Actor<'a> {
     }
 }
 
-fn normalized_request_strings(requests: &[GitRequest<'_>]) -> Vec<String> {
-    let mut out = requests
-        .iter()
-        .map(|request| request.requested.to_string())
-        .collect::<Vec<_>>();
-    out.sort();
-    out.dedup();
-    out
-}
-
-
-/// The revision a group of Git requests agrees on.
+/// A commit a fixed selector names.
 #[derive(Debug)]
 struct Selection {
     revision: git2::Oid,
@@ -1172,120 +2189,6 @@ struct Selection {
     tag: Option<String>,
     /// How to fetch it, preferring advertised refs.
     routes: Vec<Route>,
-}
-
-/// Picks the one revision that satisfies every request in a group, from the
-/// remote's advertised refs.
-fn select_revision(
-    refs: &RemoteRefs,
-    key: &GitGroupKey,
-    url: &str,
-    requests: &[GitRequest<'_>],
-) -> Result<Selection, String> {
-    let request_strings = normalized_request_strings(requests);
-    let mut version_reqs = Vec::new();
-    let mut fixed_refspecs = Vec::new();
-    for request in requests {
-        match &request.refspec {
-            RefSpec::Version(req) => version_reqs.push(req.clone()),
-            _ => fixed_refspecs.push(request.refspec.clone()),
-        }
-    }
-
-    let mut selected = if version_reqs.is_empty() {
-        None
-    } else {
-        Some(select_version(refs, &version_reqs).map_err(|err| {
-            format!(
-                "no tag for '{}' from '{}' satisfies all requests [{}]: {}",
-                key.package.0,
-                git::redact(&url),
-                request_strings.join(", "),
-                err
-            )
-        })?)
-    };
-
-    for refspec in fixed_refspecs {
-        let candidate = select_fixed(refs, &refspec).map_err(|err| {
-            format!(
-                "failed to resolve selector '{}' for '{}' from '{}': {}",
-                refspec.request_string(),
-                key.package.0,
-                git::redact(&url),
-                err
-            )
-        })?;
-        match &mut selected {
-            Some(selection) if selection.revision != candidate.revision => {
-                return Err(format!(
-                    "conflicting selectors for '{}' from '{}' [{}] resolve to different revisions",
-                    key.package.0,
-                    git::redact(&url),
-                    request_strings.join(", ")
-                ));
-            }
-            Some(selection) => {
-                if selection.tag.is_none() {
-                    selection.tag = candidate.tag;
-                }
-                selection.routes.extend(candidate.routes);
-            }
-            None => selected = Some(candidate),
-        }
-    }
-
-    let mut selected = selected.ok_or_else(|| {
-        format!("no requests collected for '{}' from '{}'", key.package.0, git::redact(&url))
-    })?;
-    if !selected.routes.iter().any(|route| matches!(route, Route::Commit)) {
-        selected.routes.push(Route::Commit);
-    }
-    Ok(selected)
-}
-
-/// The highest tagged version satisfying every requirement. `1.2.0` and
-/// `v1.2.0` name the same version, so they must point at the same commit.
-fn select_version(refs: &RemoteRefs, reqs: &[semver::VersionReq]) -> Result<Selection, String> {
-    let mut best: Option<(semver::Version, Vec<(&str, git2::Oid)>)> = None;
-    for (tag, &commit) in &refs.tags {
-        let Some(version) = git::parse_tag_version(tag) else {
-            continue;
-        };
-        if !reqs.iter().all(|req| req.matches(&version)) {
-            continue;
-        }
-        match &mut best {
-            Some((current, tags)) => match version.cmp_precedence(current) {
-                std::cmp::Ordering::Equal => tags.push((tag, commit)),
-                std::cmp::Ordering::Greater => best = Some((version, vec![(tag, commit)])),
-                std::cmp::Ordering::Less => {}
-            },
-            None => best = Some((version, vec![(tag, commit)])),
-        }
-    }
-
-    let Some((_, mut tags)) = best else {
-        return Err(format!(
-            "no tag satisfies version requirements: {}",
-            reqs.iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-    };
-    tags.sort();
-    let (tag, revision) = *tags.last().expect("at least one tag");
-    if let Some((other, _)) = tags.iter().find(|(_, commit)| *commit != revision) {
-        return Err(format!(
-            "tags `{other}` and `{tag}` name the same version but point at different commits"
-        ));
-    }
-    Ok(Selection {
-        revision,
-        tag: Some(tag.to_string()),
-        routes: vec![Route::Ref(format!("refs/tags/{tag}"))],
-    })
 }
 
 fn select_fixed(refs: &RemoteRefs, refspec: &RefSpec) -> Result<Selection, String> {
@@ -1338,10 +2241,10 @@ fn cycle_members(g: &DependencyGraph, start: petgraph::prelude::NodeIndex) -> Ve
 
 #[cfg(test)]
 mod tests {
-    use super::{GitGroupKey, GitRequest, SyncOptions, select_revision};
-    use crate::package::git::{RemoteRefs, Route};
-    use crate::package::manifest::{PackageIdentifier, RefSpec, SourceSpec, UnresolvedDependency};
+    use super::SyncOptions;
+    use crate::package::git::RemoteRefs;
     use crate::package::lockfile;
+    use crate::package::manifest::RefSpec;
     use crate::test_support::TempDir;
     use compiler::compile::config::PackageKind;
     use compiler::constants::{PACKAGE_SOURCE, PACKAGE_STORE};
@@ -1395,43 +2298,6 @@ mod tests {
         }
     }
 
-    fn key() -> GitGroupKey {
-        GitGroupKey {
-            package: PackageIdentifier("github.com/example/dep".into()),
-        }
-    }
-
-    fn request<'a>(
-        arena: &'a internment::Arena<UnresolvedDependency>,
-        refspec: RefSpec,
-    ) -> GitRequest<'a> {
-        let udep = arena.intern(UnresolvedDependency {
-            package: key().package,
-            source: SourceSpec::Git {
-                transport: None,
-                refspec: refspec.clone(),
-            },
-        });
-        GitRequest {
-            udep,
-            requested: refspec.request_string(),
-            refspec,
-        }
-    }
-
-    fn select(refs: &RemoteRefs, refspecs: &[RefSpec]) -> Result<super::Selection, String> {
-        let arena = internment::Arena::new();
-        let requests: Vec<_> = refspecs
-            .iter()
-            .map(|refspec| request(&arena, refspec.clone()))
-            .collect();
-        select_revision(refs, &key(), "https://github.com/example/dep.git", &requests)
-    }
-
-    fn version(req: &str) -> RefSpec {
-        RefSpec::Version(req.parse().expect("req"))
-    }
-
     /// Diagnostics `report` printed. Read them through [`GitFixture::sync`],
     /// which holds [`env_lock`].
     pub(super) static REPORTED: Mutex<Vec<String>> = Mutex::new(Vec::new());
@@ -1468,69 +2334,13 @@ mod tests {
     }
 
     #[test]
-    fn group_versions_select_highest_tag_satisfying_all_ranges() {
-        let refs = refs(&[("v1.0.0", 1), ("v1.1.0", 2), ("v1.2.0", 3)]);
-        let selection = select(&refs, &[version("^1.0"), version(">=1.0.0, <1.2.0")])
-            .expect("compatible selection");
-        assert_eq!(selection.revision, oid(2));
-        assert_eq!(selection.tag.as_deref(), Some("v1.1.0"));
-        assert!(matches!(&selection.routes[0], Route::Ref(name) if name == "refs/tags/v1.1.0"));
-    }
-
-    #[test]
-    fn group_versions_respect_zero_major_compatibility() {
-        let refs = refs(&[("v0.1.0", 1), ("v0.1.5", 2), ("v0.2.0", 3)]);
-        let selection = select(&refs, &[version("^0.1.0")]).expect("zero-major selection");
-        assert_eq!(selection.revision, oid(2));
-        assert_eq!(selection.tag.as_deref(), Some("v0.1.5"));
-    }
-
-    #[test]
-    fn group_versions_reject_incompatible_ranges() {
-        let refs = refs(&[("v1.0.0", 1), ("v2.0.0", 2)]);
-        let err = select(&refs, &[version("^1.0"), version("=2.0.0")])
-            .expect_err("incompatible ranges should fail");
-        assert!(err.contains("satisfies all requests"), "{err}");
-    }
-
-    #[test]
-    fn both_tag_spellings_of_a_version_must_agree() {
-        let agreeing = refs(&[("1.2.0", 1), ("v1.2.0", 1)]);
-        let selection = select(&agreeing, &[version("^1")]).expect("same commit");
-        assert_eq!(selection.tag.as_deref(), Some("v1.2.0"));
-
-        let conflicting = refs(&[("1.2.0", 1), ("v1.2.0", 2)]);
-        let err = select(&conflicting, &[version("^1")]).expect_err("different commits");
-        assert!(err.contains("point at different commits"), "{err}");
-    }
-
-    #[test]
-    fn fixed_selectors_must_resolve_to_same_revision() {
-        let refs = refs(&[("v1.0.0", 1), ("v1.1.0", 2)]);
-        let err = select(
-            &refs,
-            &[RefSpec::Tag("v1.0.0".into()), RefSpec::Tag("v1.1.0".into())],
-        )
-        .expect_err("different fixed revisions should fail");
-        assert!(err.contains("resolve to different revisions"), "{err}");
-    }
-
-    #[test]
-    fn fixed_and_version_selectors_can_coalesce_on_same_revision() {
-        let refs = refs(&[("v1.0.0", 1), ("v1.1.0", 2)]);
-        let selection = select(&refs, &[version("=1.0.0"), RefSpec::Tag("v1.0.0".into())])
-            .expect("same revision should coalesce");
-        assert_eq!(selection.revision, oid(1));
-        assert_eq!(selection.tag.as_deref(), Some("v1.0.0"));
-    }
-
-    #[test]
     fn default_branch_follows_the_remote_head() {
         let mut refs = refs(&[]);
         refs.branches.insert("trunk".into(), oid(7));
         refs.branches.insert("main".into(), oid(8));
         refs.default_branch = Some("trunk".into());
-        let selection = select(&refs, &[RefSpec::DefaultBranch]).expect("default branch");
+        let selection =
+            super::select_fixed(&refs, &RefSpec::DefaultBranch).expect("default branch");
         assert_eq!(selection.revision, oid(7));
         assert_eq!(selection.tag, None);
     }
@@ -1807,7 +2617,7 @@ mod tests {
         let fixture = git_fixture("fresh-sync", &dep_manifest(DEP, "1.2.0"));
         assert!(fixture.sync(SyncOptions::default()));
         let lock = fixture.lock();
-        assert_eq!(lock.version, 3);
+        assert_eq!(lock.version, 4);
         let entry = &lock.package[0];
         assert_eq!(
             entry.source_type,
@@ -1887,11 +2697,12 @@ mod tests {
     fn outdated_lockfiles_are_regenerated_unless_locked() {
         let fixture = git_fixture("outdated-lock", &dep_manifest(DEP, "1.2.0"));
         let lock_path = fixture.root.join("package.lock");
-        let v2 = "version = 2\ngenerated_by = \"taro 0.1.0\"\npackage = []\n";
-        std::fs::write(&lock_path, v2).expect("v2 lock");
+        // Version 3 locks have no request edges, so they are regenerated.
+        let v3 = "version = 3\ngenerated_by = \"taro 0.1.0\"\npackage = []\n";
+        std::fs::write(&lock_path, v3).expect("v3 lock");
         assert!(!fixture.sync(LOCKED), "--locked cannot rewrite the lock");
         assert!(fixture.sync(SyncOptions::default()));
-        assert_eq!(fixture.lock().version, 3);
+        assert_eq!(fixture.lock().version, 4);
     }
 
     #[test]
@@ -2062,7 +2873,7 @@ mod tests {
                 fixture.upstream.display()
             ),
         );
-        fixture.sync_fails_with(SyncOptions::default(), "no published version at");
+        fixture.sync_fails_with(SyncOptions::default(), "needs a release, but");
     }
 
     #[test]
@@ -2307,11 +3118,20 @@ mod tests {
         let fixture = git_fixture("index-locked-miss", &dep_manifest(DEP, "1.2.0"));
         fixture.publish(&[fixture.describe("v1.2.0")]);
         assert!(fixture.sync(SyncOptions::default()));
-        fixture.require("version = \"^1.1\"", "");
         let _missing = fixture.unreachable_index();
+        // The locked 1.2.0 does not satisfy ^1.3: a lock miss.
+        fixture.require("version = \"^1.3\"", "");
         let (ok, reported) = fixture.sync_reporting(LOCKED);
         assert!(!ok);
         assert!(reported.contains("has no entry for"), "{reported}");
+        assert!(reported.contains("'version:^1.3'"), "{reported}");
+        assert!(!reported.contains("package index"), "{reported}");
+        // It satisfies ^1.1, so the edge replays, but the edited request is
+        // drift.
+        fixture.require("version = \"^1.1\"", "");
+        let (ok, reported) = fixture.sync_reporting(LOCKED);
+        assert!(!ok, "the edited request is drift");
+        assert!(!reported.contains("has no entry for"), "{reported}");
         assert!(!reported.contains("package index"), "{reported}");
     }
 
@@ -2676,5 +3496,846 @@ mod tests {
         let (ok, reported) = git.sync_reporting(SyncOptions::default());
         assert!(ok, "{reported}");
         assert!(reported.contains("mutable selector"), "{reported}");
+    }
+
+    const A: &str = "github.com/example/a";
+
+    /// Root requires DEP `root_req` (through the fixture's upstream) and the
+    /// path package `a`, which requires DEP `a_req`. Upstream has releases
+    /// 1.0.0, 1.4.0 and 2.1.0.
+    fn two_lines(label: &str, root_req: &str, a_req: &str) -> GitFixture {
+        let fixture = git_fixture(label, &dep_manifest(DEP, "1.0.0"));
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        repo.tag_delete("v1.2.0").expect("drop the fixture's tag");
+        tag(&repo, "v1.0.0", fixture.revision);
+        fixture.release("v1.4.0", &dep_manifest(DEP, "1.4.0"));
+        fixture.release("v2.1.0", &dep_manifest(DEP, "2.1.0"));
+        let a = fixture.root.parent().unwrap().join("a");
+        write_manifest(
+            &a,
+            &format!(
+                "[package]\nname = \"{A}\"\nkind = \"library\"\n\n[require]\n\"{DEP}\" = \"{a_req}\"\n"
+            ),
+        );
+        fixture.require(
+            &format!("version = \"{root_req}\""),
+            &format!("\"{A}\" = {{ path = \"../a\" }}\n"),
+        );
+        fixture
+    }
+
+    /// The locked version each edge into DEP selects, by parent name.
+    fn dep_versions(lock: &lockfile::LockFile) -> Vec<(String, String)> {
+        let version_of = |node: &str| {
+            let entry = lock
+                .package
+                .iter()
+                .find(|entry| entry.node == node)
+                .expect("node");
+            entry.version.clone().unwrap_or_default()
+        };
+        let mut out = Vec::new();
+        if let Some(edge) = lock.root.deps.get("dep") {
+            out.push(("root".to_string(), version_of(&edge.node)));
+        }
+        for entry in &lock.package {
+            if let Some(edge) = entry.deps.get("dep") {
+                out.push((entry.name.clone(), version_of(&edge.node)));
+            }
+        }
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn major_versions_get_one_copy_each() {
+        let fixture = two_lines("two-majors", "^2", "^1");
+        assert!(fixture.sync(SyncOptions::default()));
+        let lock = fixture.lock();
+        assert_eq!(
+            dep_versions(&lock),
+            vec![
+                (A.to_string(), "1.4.0".to_string()),
+                ("root".to_string(), "2.1.0".to_string())
+            ]
+        );
+        let copies: Vec<_> = lock
+            .package
+            .iter()
+            .filter(|entry| entry.name == DEP)
+            .collect();
+        assert_eq!(copies.len(), 2);
+        assert_eq!(lock.root.deps["dep"].request, "version:^2");
+
+        // The compiler sees two packages with different identifiers.
+        let graph = match super::sync_dependencies(fixture.root.clone(), LOCKED) {
+            Ok(graph) => graph,
+            Err(_) => panic!("the written lock is current"),
+        };
+        let mut identifiers: Vec<_> = graph
+            .ordered_packages()
+            .filter(|(_, package)| package.package.0 == DEP)
+            .map(|(_, package)| package.unique_identifier().expect("identifier").to_string())
+            .collect();
+        identifiers.dedup();
+        assert_eq!(identifiers.len(), 2, "{identifiers:?}");
+        assert!(
+            identifiers.iter().all(|id| id.len() == "dep-".len() + 16),
+            "{identifiers:?}"
+        );
+    }
+
+    #[test]
+    fn requests_on_one_line_share_a_copy() {
+        let fixture = two_lines("one-line", "^1.2", "^1");
+        assert!(fixture.sync(SyncOptions::default()));
+        let lock = fixture.lock();
+        assert_eq!(
+            dep_versions(&lock),
+            vec![
+                (A.to_string(), "1.4.0".to_string()),
+                ("root".to_string(), "1.4.0".to_string())
+            ]
+        );
+        assert_eq!(
+            lock.package
+                .iter()
+                .filter(|entry| entry.name == DEP)
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn locked_builds_replay_every_copy_offline() {
+        let fixture = two_lines("two-majors-offline", "^2", "^1");
+        assert!(fixture.sync(SyncOptions::default()));
+        let before = fixture.lock();
+        std::fs::remove_dir_all(&fixture.upstream).expect("remove upstream");
+        assert!(fixture.sync(LOCKED), "both copies replay from the lock");
+        assert!(lockfile::equivalent(&before, &fixture.lock()));
+        assert!(
+            fixture.sync(SyncOptions::default()),
+            "replays without the remote"
+        );
+    }
+
+    #[test]
+    fn newer_releases_do_not_move_locked_copies() {
+        let fixture = two_lines("two-majors-locked", "^2", "^1");
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.release("v1.5.0", &dep_manifest(DEP, "1.5.0"));
+        fixture.release("v2.2.0", &dep_manifest(DEP, "2.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(
+            dep_versions(&fixture.lock()),
+            vec![
+                (A.to_string(), "1.4.0".to_string()),
+                ("root".to_string(), "2.1.0".to_string())
+            ]
+        );
+        assert!(fixture.sync(SyncOptions {
+            update_lock: true,
+            ..SyncOptions::default()
+        }));
+        assert_eq!(
+            dep_versions(&fixture.lock()),
+            vec![
+                (A.to_string(), "1.5.0".to_string()),
+                ("root".to_string(), "2.2.0".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn path_dependencies_replace_only_their_line() {
+        let fixture = two_lines("path-line", "^2", "^1");
+        let local = fixture.root.parent().unwrap().join("local-dep");
+        write_manifest(&local, &dep_manifest(DEP, "1.9.0"));
+        // The root uses its local copy of line 1, which `a` then gets, and
+        // nothing requests line 2.
+        let a = fixture.root.parent().unwrap().join("a");
+        write_manifest(
+            &a,
+            &format!(
+                "[package]\nname = \"{A}\"\nkind = \"library\"\n\n[require]\n\"{DEP}\" = \"^1\"\n"
+            ),
+        );
+        write_manifest(
+            &fixture.root,
+            &format!(
+                "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"{DEP}\" = {{ path = \"../local-dep\" }}\n\"{A}\" = {{ path = \"../a\" }}\n"
+            ),
+        );
+        assert!(fixture.sync(SyncOptions::default()));
+        let lock = fixture.lock();
+        let entry = |node: &str| {
+            lock.package
+                .iter()
+                .find(|entry| entry.node == node)
+                .unwrap()
+        };
+        let a_entry = lock.package.iter().find(|entry| entry.name == A).unwrap();
+        assert_eq!(
+            entry(&a_entry.deps["dep"].node).source_type,
+            lockfile::LockSourceType::Path
+        );
+        assert_eq!(a_entry.deps["dep"].node, lock.root.deps["dep"].node);
+        // `a`'s edge replays to the override, so a locked build needs no
+        // network (the package's URL is unreachable here).
+        assert!(fixture.sync(LOCKED), "the path edge replays");
+
+        let (_, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(!reported.contains("mutable selector"), "{reported}");
+
+        // A request its version does not satisfy needs the other releases:
+        // here, unreachable.
+        write_manifest(
+            &a,
+            &format!(
+                "[package]\nname = \"{A}\"\nkind = \"library\"\n\n[require]\n\"{DEP}\" = \"^1.10\"\n"
+            ),
+        );
+        assert!(!fixture.sync(SyncOptions::default()));
+    }
+
+    #[test]
+    fn unindexed_releases_must_be_the_version_their_tag_names() {
+        let fixture = git_fixture("tag-version", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v1.3.0", &dep_manifest(DEP, "1.2.5"));
+        fixture.sync_fails_with(
+            SyncOptions::default(),
+            "but its manifest declares version 1.2.5",
+        );
+        // Before, a mismatched tag was skipped for an older one; now it is an
+        // error, so one commit is one version on one line.
+        fixture.release(
+            "v1.4.0",
+            &format!("[package]\nname = \"{DEP}\"\nkind = \"library\"\n"),
+        );
+        fixture.sync_fails_with(
+            SyncOptions::default(),
+            "but its manifest declares no version",
+        );
+    }
+
+    #[test]
+    fn packages_cannot_require_themselves() {
+        let fixture = git_fixture("self-require", &dep_manifest(DEP, "1.2.0"));
+        write_manifest(
+            &fixture.root,
+            "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"github.com/example/root\" = { version = \"^1\", alias = \"me\" }\n",
+        );
+        fixture.sync_fails_with(
+            SyncOptions::default(),
+            "requires its own package name as 'me'",
+        );
+    }
+
+    #[test]
+    fn alternating_selections_are_an_error() {
+        // The design's example: with A 1.1 requiring B =1.0.0 and B 1.1
+        // requiring A =1.0.0, the passes alternate between the two pairs.
+        const B: &str = "github.com/example/b";
+        let fixture = git_fixture("alternating", &dep_manifest(DEP, "1.0.0"));
+        let a = Repository::open(&fixture.upstream).expect("upstream");
+        a.tag_delete("v1.2.0").expect("drop the fixture's tag");
+        tag(&a, "v1.0.0", fixture.revision);
+        fixture.release(
+            "v1.1.0",
+            &format!(
+                "{}\n[require]\n\"{B}\" = \"=1.0.0\"\n",
+                dep_manifest(DEP, "1.1.0")
+            ),
+        );
+        let b_upstream = fixture.root.parent().unwrap().join("b-upstream");
+        std::fs::create_dir_all(&b_upstream).expect("b upstream");
+        let b = Repository::init(&b_upstream).expect("b repo");
+        let first = commit_file(&b, &b_upstream, &dep_manifest(B, "1.0.0"));
+        tag(&b, "v1.0.0", first);
+        let second = commit_file(
+            &b,
+            &b_upstream,
+            &format!(
+                "{}\n[require]\n\"{DEP}\" = \"=1.0.0\"\n",
+                dep_manifest(B, "1.1.0")
+            ),
+        );
+        tag(&b, "v1.1.0", second);
+        fixture.require(
+            "version = \"^1\"",
+            &format!(
+                "\"{B}\" = {{ version = \"^1\", git = \"{}\" }}\n",
+                b_upstream.display()
+            ),
+        );
+        fixture.sync_fails_with(SyncOptions::default(), "keeps changing its selections");
+    }
+
+    /// Writes a library at `../{dir}` requiring DEP as `requirement` (a TOML
+    /// value), and returns the root's line requiring it by path.
+    fn path_library(fixture: &GitFixture, dir: &str, requirement: &str) -> String {
+        let name = format!("github.com/example/{dir}");
+        write_manifest(
+            &fixture.root.parent().unwrap().join(dir),
+            &format!(
+                "[package]\nname = \"{name}\"\nkind = \"library\"\n\n[require]\n\"{DEP}\" = {requirement}\n"
+            ),
+        );
+        format!("\"{name}\" = {{ path = \"../{dir}\" }}\n")
+    }
+
+    /// Writes a root that requires DEP through `dep` (a TOML value) and
+    /// `extra` lines.
+    fn root_requiring(fixture: &GitFixture, dep: &str, extra: &str) {
+        write_manifest(
+            &fixture.root,
+            &format!(
+                "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n\"{DEP}\" = {dep}\n{extra}"
+            ),
+        );
+    }
+
+    impl GitFixture {
+        fn edit_lock(&self, edit: impl FnOnce(&mut lockfile::LockFile)) {
+            let mut lock = self.lock();
+            edit(&mut lock);
+            lockfile::write(&self.root.join("package.lock"), &lock).expect("write lock");
+        }
+    }
+
+    #[test]
+    fn a_tag_naming_another_version_is_checked_on_every_line() {
+        // `v2.0.0` tags a commit whose manifest declares 1.0.0. Pinned by
+        // tag, it sits on line 1; as the release `^2` selects, it must fail
+        // the version check even though line 1 already fetched it.
+        let fixture = git_fixture("fixed-then-release", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("v2.0.0", &dep_manifest(DEP, "1.0.0"));
+        let a = path_library(&fixture, "a", "\"^2\"");
+        fixture.require("tag = \"v2.0.0\"", &a);
+        fixture.sync_fails_with(
+            SyncOptions::default(),
+            "but its manifest declares version 1.0.0",
+        );
+    }
+
+    #[test]
+    fn locked_branch_pins_at_a_release_serve_new_semver_requests() {
+        // The branch head is the `v1.2.0` release, but releases did not
+        // matter when it was locked, so the lock records no tag.
+        let fixture = git_fixture("branch-at-release", &dep_manifest(DEP, "1.2.0"));
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        let branch = repo
+            .head()
+            .expect("head")
+            .shorthand()
+            .expect("branch")
+            .to_string();
+        fixture.require(&format!("branch = \"{branch}\""), "");
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(fixture.lock().package[0].tag, None);
+
+        let a = path_library(&fixture, "a", "\"^1\"");
+        fixture.require(&format!("branch = \"{branch}\""), &a);
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        let lock = fixture.lock();
+        assert_eq!(
+            lock.package
+                .iter()
+                .filter(|entry| entry.name == DEP)
+                .count(),
+            1
+        );
+        assert_eq!(
+            dep_versions(&lock),
+            vec![
+                ("github.com/example/a".to_string(), "1.2.0".to_string()),
+                ("root".to_string(), "1.2.0".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn locked_tags_are_releases_only_when_a_release_names_them() {
+        // `nightly` is at 1.3.0, which no release tag names.
+        let fixture = git_fixture("nightly", &dep_manifest(DEP, "1.2.0"));
+        fixture.release("nightly", &dep_manifest(DEP, "1.3.0"));
+        fixture.require("tag = \"nightly\"", "");
+        assert!(fixture.sync(SyncOptions::default()));
+        let a = path_library(&fixture, "a", "\"^1\"");
+        fixture.require("tag = \"nightly\"", &a);
+        fixture.sync_fails_with(SyncOptions::default(), "needs a release");
+    }
+
+    #[test]
+    fn unversioned_path_overrides_replay_under_locked() {
+        let fixture = git_fixture("unversioned-path", &dep_manifest(DEP, "1.2.0"));
+        write_manifest(
+            &fixture.root.parent().unwrap().join("local-dep"),
+            &format!("[package]\nname = \"{DEP}\"\nkind = \"library\"\n"),
+        );
+        let a = path_library(&fixture, "a", "\"^1\"");
+        let b = path_library(&fixture, "b", "\"^2\"");
+        root_requiring(&fixture, "{ path = \"../local-dep\" }", &(a + &b));
+        assert!(fixture.sync(SyncOptions::default()));
+        assert!(fixture.sync(LOCKED), "both edges replay to the override");
+    }
+
+    #[test]
+    fn stale_lock_versions_are_lock_misses() {
+        let fixture = two_lines("stale-version", "^2", "^1");
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.release("v1.5.0", &dep_manifest(DEP, "1.5.0"));
+        // The entry for 1.4.0 claims to be 1.9.0, and `a` now asks for ^1.5.
+        fixture.edit_lock(|lock| {
+            for entry in &mut lock.package {
+                if entry.version.as_deref() == Some("1.4.0") {
+                    // Consistent with its tag, so only the manifest tells.
+                    entry.version = Some("1.9.0".into());
+                    entry.tag = Some("v1.9.0".into());
+                }
+            }
+        });
+        let a = fixture.root.parent().unwrap().join("a");
+        write_manifest(
+            &a,
+            &format!(
+                "[package]\nname = \"{A}\"\nkind = \"library\"\n\n[require]\n\"{DEP}\" = \"^1.5\"\n"
+            ),
+        );
+        fixture.sync_fails_with(LOCKED, "but its manifest declares 1.4.0");
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(
+            dep_versions(&fixture.lock()),
+            vec![
+                (A.to_string(), "1.5.0".to_string()),
+                ("root".to_string(), "2.1.0".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn commit_edges_replay_only_to_that_commit() {
+        let fixture = git_fixture("commit-edge", &dep_manifest(DEP, "1.2.0"));
+        let first = fixture.revision;
+        let second = fixture.release("v1.3.0", &dep_manifest(DEP, "1.3.0"));
+        fixture.require(&format!("commit = \"{first}\""), "");
+        assert!(fixture.sync(SyncOptions::default()));
+        // An edited edge claims the locked entry is the second commit.
+        fixture.edit_lock(|lock| {
+            lock.root.deps.get_mut("dep").unwrap().request = format!("commit:{second}");
+        });
+        fixture.require(&format!("commit = \"{second}\""), "");
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(fixture.locked_revision(), Some(second.to_string()));
+    }
+
+    #[test]
+    fn an_unusable_locked_copy_unlocks_only_itself() {
+        let fixture = two_lines("unlock-one", "^2", "^1");
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.release("v1.5.0", &dep_manifest(DEP, "1.5.0"));
+        fixture.release("v2.2.0", &dep_manifest(DEP, "2.2.0"));
+        fixture.edit_lock(|lock| {
+            for entry in &mut lock.package {
+                if entry.version.as_deref() == Some("2.1.0") {
+                    // Consistent with its tag, so only the manifest tells.
+                    entry.version = Some("2.9.0".into());
+                    entry.tag = Some("v2.9.0".into());
+                }
+            }
+        });
+        assert!(fixture.sync(SyncOptions::default()));
+        // Line 2 resolves again; line 1 keeps its lock entry.
+        assert_eq!(
+            dep_versions(&fixture.lock()),
+            vec![
+                (A.to_string(), "1.4.0".to_string()),
+                ("root".to_string(), "2.2.0".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn path_overrides_skip_the_releases_only_when_the_lock_holds_no_other_line() {
+        // Lock `a`'s `^2` at 2.1.0 through the URL the name implies, as if
+        // fetched from it.
+        let fixture = two_lines("path-first", "^2", "^2");
+        assert!(fixture.sync(SyncOptions::default()));
+        let url = super::derive_git_url(DEP).unwrap().to_string();
+        fixture.edit_lock(|lock| {
+            let mut renamed = std::collections::BTreeMap::new();
+            for entry in &mut lock.package {
+                if entry.name == DEP {
+                    entry.url = Some(url.clone());
+                    let node =
+                        lockfile::node_from_git(DEP, &url, entry.revision.as_deref().unwrap());
+                    renamed.insert(std::mem::replace(&mut entry.node, node.clone()), node);
+                }
+            }
+            for edges in lock
+                .package
+                .iter_mut()
+                .map(|entry| &mut entry.deps)
+                .chain([&mut lock.root.deps])
+            {
+                for edge in edges.values_mut() {
+                    if let Some(node) = renamed.get(&edge.node) {
+                        edge.node = node.clone();
+                    }
+                }
+            }
+        });
+        // The root now overrides line 1 and adds `b`, whose `>=1, <3` belongs
+        // on line 2 beside `a`. Without the releases it would land on the
+        // override; with them (unreachable here) it must not.
+        write_manifest(
+            &fixture.root.parent().unwrap().join("local-dep"),
+            &dep_manifest(DEP, "1.9.0"),
+        );
+        let b = path_library(&fixture, "b", "\">=1, <3\"");
+        root_requiring(
+            &fixture,
+            "{ path = \"../local-dep\" }",
+            &format!("\"{A}\" = {{ path = \"../a\" }}\n{b}"),
+        );
+        fixture.sync_fails_with(SyncOptions::default(), "cannot reach");
+    }
+
+    #[test]
+    fn lock_entries_without_a_tree_hash_do_not_replay() {
+        let fixture = git_fixture("no-tree-hash", &dep_manifest(DEP, "1.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.edit_lock(|lock| lock.package[0].tree_hash = None);
+        fixture.sync_fails_with(LOCKED, "has no entry for");
+    }
+
+    /// A new upstream repository beside the fixture's, with `manifest`
+    /// committed and tagged `tag_name`.
+    fn upstream_with(fixture: &GitFixture, dir: &str, manifest: &str, tag_name: &str) -> PathBuf {
+        let path = fixture.root.parent().unwrap().join(dir);
+        std::fs::create_dir_all(&path).expect("upstream");
+        let repo = Repository::init(&path).expect("repo");
+        let revision = commit_file(&repo, &path, manifest);
+        tag(&repo, tag_name, revision);
+        path
+    }
+
+    /// Commits `manifest` upstream on a new branch `name`, leaving the tags.
+    fn branch_with(fixture: &GitFixture, name: &str, manifest: &str) -> Oid {
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        let revision = commit_file(&repo, &fixture.upstream, manifest);
+        repo.branch(name, &repo.find_commit(revision).expect("commit"), false)
+            .expect("branch");
+        revision
+    }
+
+    #[test]
+    fn one_commit_selected_two_ways_still_settles() {
+        // The root pins DEP by branch at its v1.2.0 release, which DEP needs
+        // to be once `a` (only reached in the second pass) asks for `^1`.
+        // DEP's own edge to `q` then moves from the branch selection to the
+        // release selection of the same commit: a change, not a cycle.
+        const Q: &str = "github.com/example/q";
+        const GIT_A: &str = "github.com/example/a";
+        let fixture = git_fixture(
+            "two-ways",
+            &format!(
+                "{}\n[require]\n\"{Q}\" = \"^1\"\n",
+                dep_manifest(DEP, "1.2.0")
+            ),
+        );
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        let branch = repo
+            .head()
+            .expect("head")
+            .shorthand()
+            .expect("branch")
+            .to_string();
+        let q = upstream_with(&fixture, "q-upstream", &dep_manifest(Q, "1.0.0"), "v1.0.0");
+        let a = upstream_with(
+            &fixture,
+            "a-upstream",
+            &format!(
+                "{}\n[require]\n\"{DEP}\" = \"^1\"\n",
+                dep_manifest(GIT_A, "1.0.0")
+            ),
+            "v1.0.0",
+        );
+        fixture.require(
+            &format!("branch = \"{branch}\""),
+            &format!(
+                "\"{Q}\" = {{ version = \"^1\", git = \"{}\" }}\n\"{GIT_A}\" = {{ version = \"^1\", git = \"{}\" }}\n",
+                q.display(),
+                a.display()
+            ),
+        );
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+    }
+
+    #[test]
+    fn fixed_selections_on_their_own_line_need_no_index() {
+        let fixture = git_fixture("fixed-no-index", &dep_manifest(DEP, "1.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        branch_with(&fixture, "two", &dep_manifest(DEP, "2.0.0"));
+        let a = path_library(&fixture, "a", "{ branch = \"two\" }");
+        fixture.require("version = \"^1.2\"", &a);
+        // `^1.2` replays and the branch is on line 2: Git alone suffices.
+        let _index = fixture.unreachable_index();
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        assert_eq!(
+            fixture
+                .lock()
+                .package
+                .iter()
+                .filter(|entry| entry.name == DEP)
+                .count(),
+            2
+        );
+    }
+
+    #[test]
+    fn fixed_selections_alone_on_a_line_record_only_their_own_tag() {
+        // The branch head is the v2.0.0 release, but nothing on line 2 needs
+        // a release, so the tag is never checked and not recorded.
+        let fixture = git_fixture("fixed-tag", &dep_manifest(DEP, "1.2.0"));
+        let two = branch_with(&fixture, "two", &dep_manifest(DEP, "2.0.0"));
+        tag(&Repository::open(&fixture.upstream).unwrap(), "v2.0.0", two);
+        let a = path_library(&fixture, "a", "{ branch = \"two\" }");
+        fixture.require("version = \"^1.2\"", &a);
+        assert!(fixture.sync(SyncOptions::default()));
+        let lock = fixture.lock();
+        let entry = lock
+            .package
+            .iter()
+            .find(|entry| entry.version.as_deref() == Some("2.0.0"))
+            .expect("line 2");
+        assert_eq!(entry.tag, None);
+    }
+
+    #[test]
+    fn lock_entries_with_a_malformed_tree_hash_do_not_replay() {
+        let fixture = git_fixture("bad-tree-hash", &dep_manifest(DEP, "1.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.edit_lock(|lock| lock.package[0].tree_hash = Some("tree1:abc".into()));
+        fixture.sync_fails_with(LOCKED, "has no entry for");
+    }
+
+    #[test]
+    fn a_request_for_the_root_package_selects_the_root() {
+        // `b` requires the root's own package on its line: that is the root
+        // (a cycle), never a second copy fetched from the remote.
+        let fixture = git_fixture("root-line", &dep_manifest(DEP, "1.2.0"));
+        let b = fixture.root.parent().unwrap().join("b");
+        write_manifest(
+            &b,
+            "[package]\nname = \"github.com/example/b\"\nkind = \"library\"\n\n[require]\n\"github.com/example/root\" = \"^1\"\n",
+        );
+        write_manifest(
+            &fixture.root,
+            "[package]\nname = \"github.com/example/root\"\nversion = \"1.1.0\"\nkind = \"executable\"\n\n[require]\n\"github.com/example/b\" = { path = \"../b\" }\n",
+        );
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(!ok);
+        assert!(!reported.contains("cannot reach"), "{reported}");
+    }
+
+    #[test]
+    fn conflicts_on_stale_locked_lines_resolve_again() {
+        // The branch commit declares 2.0.0, but its edited lock entry says
+        // 1.0.0, so it seems to share line 1 with `a`'s tag.
+        let fixture = git_fixture("stale-fixed", &dep_manifest(DEP, "1.2.0"));
+        branch_with(&fixture, "two", &dep_manifest(DEP, "2.0.0"));
+        fixture.require("branch = \"two\"", "");
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.edit_lock(|lock| lock.package[0].version = Some("1.0.0".into()));
+        let a = path_library(&fixture, "a", "{ tag = \"v1.2.0\" }");
+        fixture.require("branch = \"two\"", &a);
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        let lock = fixture.lock();
+        let mut versions: Vec<_> = lock
+            .package
+            .iter()
+            .filter(|entry| entry.name == DEP)
+            .filter_map(|entry| entry.version.clone())
+            .collect();
+        versions.sort();
+        assert_eq!(versions, ["1.2.0", "2.0.0"]);
+    }
+
+    #[test]
+    fn missing_refs_of_displaced_parents_are_not_errors() {
+        // Pass 1 selects `a` 1.1, whose `x` branch is gone; pass 2 finds that
+        // `b` pins `a` 1.0, which needs no `x`.
+        const GIT_A: &str = "github.com/example/a";
+        const GIT_B: &str = "github.com/example/b";
+        const X: &str = "github.com/example/x";
+        let fixture = git_fixture("missing-ref", &dep_manifest(DEP, "1.2.0"));
+        let a_path = fixture.root.parent().unwrap().join("a-upstream");
+        std::fs::create_dir_all(&a_path).unwrap();
+        let a = Repository::init(&a_path).unwrap();
+        let old = commit_file(&a, &a_path, &dep_manifest(GIT_A, "1.0.0"));
+        tag(&a, "v1.0.0", old);
+        let new = commit_file(
+            &a,
+            &a_path,
+            &format!(
+                "{}\n[require]\n\"{X}\" = {{ branch = \"gone\" }}\n",
+                dep_manifest(GIT_A, "1.1.0")
+            ),
+        );
+        tag(&a, "v1.1.0", new);
+        let b = upstream_with(
+            &fixture,
+            "b-upstream",
+            &format!(
+                "{}\n[require]\n\"{GIT_A}\" = \"=1.0.0\"\n",
+                dep_manifest(GIT_B, "1.0.0")
+            ),
+            "v1.0.0",
+        );
+        let x = upstream_with(&fixture, "x-upstream", &dep_manifest(X, "1.0.0"), "v1.0.0");
+        let git = |name: &str, path: &Path| {
+            format!(
+                "\"{name}\" = {{ version = \"^1\", git = \"{}\" }}\n",
+                path.display()
+            )
+        };
+        write_manifest(
+            &fixture.root,
+            &format!(
+                "[package]\nname = \"github.com/example/root\"\nkind = \"executable\"\n\n[require]\n{}{}{}",
+                git(GIT_A, &a_path),
+                git(GIT_B, &b),
+                git(X, &x)
+            ),
+        );
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+    }
+
+    #[test]
+    fn tag_selectors_of_one_commit_are_recorded_whoever_asks_first() {
+        let fixture = git_fixture("tag-order", &dep_manifest(DEP, "1.2.0"));
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        let branch = repo
+            .head()
+            .expect("head")
+            .shorthand()
+            .expect("branch")
+            .to_string();
+        // The root (visited first) asks by branch, `a` by tag.
+        let a = path_library(&fixture, "a", "{ tag = \"v1.2.0\" }");
+        fixture.require(&format!("branch = \"{branch}\""), &a);
+        assert!(fixture.sync(SyncOptions::default()));
+        assert_eq!(
+            fixture
+                .lock()
+                .package
+                .iter()
+                .find(|e| e.name == DEP)
+                .unwrap()
+                .tag
+                .as_deref(),
+            Some("v1.2.0")
+        );
+    }
+
+    #[test]
+    fn shortened_lock_revisions_do_not_replay() {
+        let fixture = git_fixture("short-revision", &dep_manifest(DEP, "1.2.0"));
+        assert!(fixture.sync(SyncOptions::default()));
+        fixture.edit_lock(|lock| {
+            let revision = lock.package[0].revision.clone().unwrap();
+            lock.package[0].revision = Some(revision[..8].to_string());
+        });
+        fixture.sync_fails_with(LOCKED, "has no entry for");
+    }
+
+    #[test]
+    fn drift_names_the_changed_edge_and_its_copy() {
+        let fixture = two_lines("drift-edge", "^2", "^1");
+        assert!(fixture.sync(SyncOptions::default()));
+        let a = fixture.root.parent().unwrap().join("a");
+        write_manifest(
+            &a,
+            &format!(
+                "[package]\nname = \"{A}\"\nkind = \"library\"\n\n[require]\n\"{DEP}\" = \"^1.2\"\n"
+            ),
+        );
+        fixture.sync_fails_with(
+            LOCKED,
+            &format!("locked {DEP} 1.4.0 through version:^1, now {DEP} 1.4.0 through version:^1.2"),
+        );
+    }
+
+    #[test]
+    fn provisional_conflicts_keep_correct_lock_entries() {
+        // DEP's branch is locked at 1.0.0 and has since moved to 2.0.0. In
+        // the second pass `a` 1.1 pins DEP's v1.1.0 tag on line 1, a conflict
+        // that disappears once `b` displaces `a` to 1.0. The locked branch
+        // entry is correct, so it must stay locked.
+        const GIT_A: &str = "github.com/example/a";
+        const GIT_B: &str = "github.com/example/b";
+        let fixture = git_fixture("provisional", &dep_manifest(DEP, "1.0.0"));
+        let repo = Repository::open(&fixture.upstream).expect("upstream");
+        let branch = repo
+            .head()
+            .expect("head")
+            .shorthand()
+            .expect("branch")
+            .to_string();
+        fixture.require(&format!("branch = \"{branch}\""), "");
+        assert!(fixture.sync(SyncOptions::default()));
+        let locked = fixture.locked_revision();
+
+        fixture.release("v1.1.0", &dep_manifest(DEP, "1.1.0"));
+        commit_file(&repo, &fixture.upstream, &dep_manifest(DEP, "2.0.0"));
+        let a_path = fixture.root.parent().unwrap().join("a-upstream");
+        std::fs::create_dir_all(&a_path).unwrap();
+        let a = Repository::init(&a_path).unwrap();
+        let old = commit_file(&a, &a_path, &dep_manifest(GIT_A, "1.0.0"));
+        tag(&a, "v1.0.0", old);
+        let new = commit_file(
+            &a,
+            &a_path,
+            &format!(
+                "{}\n[require]\n\"{DEP}\" = {{ tag = \"v1.1.0\" }}\n",
+                dep_manifest(GIT_A, "1.1.0")
+            ),
+        );
+        tag(&a, "v1.1.0", new);
+        let b = upstream_with(
+            &fixture,
+            "b-upstream",
+            &format!(
+                "{}\n[require]\n\"{GIT_A}\" = \"=1.0.0\"\n",
+                dep_manifest(GIT_B, "1.0.0")
+            ),
+            "v1.0.0",
+        );
+        let git = |name: &str, path: &Path| {
+            format!(
+                "\"{name}\" = {{ version = \"^1\", git = \"{}\" }}\n",
+                path.display()
+            )
+        };
+        fixture.require(
+            &format!("branch = \"{branch}\""),
+            &(git(GIT_A, &a_path) + &git(GIT_B, &b)),
+        );
+        let (ok, reported) = fixture.sync_reporting(SyncOptions::default());
+        assert!(ok, "{reported}");
+        let lock = fixture.lock();
+        let dep = lock
+            .package
+            .iter()
+            .find(|entry| entry.name == DEP)
+            .expect("dep");
+        assert_eq!(dep.revision, locked);
     }
 }

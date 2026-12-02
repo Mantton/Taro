@@ -13,6 +13,8 @@ use std::{hash::Hash, os::unix::ffi::OsStrExt, path::PathBuf};
 #[derive(Debug, Clone, Hash, PartialEq, Eq)]
 pub struct ResolvedPackage {
     pub package: PackageIdentifier,
+    /// Its manifest's `version`.
+    pub version: Option<semver::Version>,
     pub source: ResolvedSource,
     pub kind: PackageKind,
     pub no_std_prelude: bool,
@@ -39,8 +41,10 @@ impl ResolvedPackage {
             }
         };
 
+        // 16 hex digits, as lock nodes are: copies of one package on several
+        // lines must never collide.
         let hash = hasher.finalize().to_string();
-        let short = hash.get(0..8).unwrap_or(hash.as_str());
+        let short = hash.get(0..16).unwrap_or(hash.as_str());
         Ok(format!("{}-{}", name, short).into())
     }
 }
@@ -66,7 +70,6 @@ pub enum ResolvedSource {
         /// Selected through the package index, which vouches for the
         /// revision and its tree hash.
         indexed: bool,
-        requests: Vec<EcoString>,
     },
 }
 
@@ -85,6 +88,36 @@ impl ValidatedDependencyGraph {
         self.ordered
             .iter()
             .map(|&index| (index, &self.graph[index]))
+    }
+
+    /// How messages name `package`: with its version when the graph holds
+    /// several copies of it.
+    pub fn display_name(&self, package: &ResolvedPackage) -> String {
+        let copies = self
+            .graph
+            .node_weights()
+            .filter(|other| other.package == package.package)
+            .count();
+        match &package.version {
+            Some(version) if copies > 1 => format!("{} {}", package.package.0, version),
+            _ => package.package.0.to_string(),
+        }
+    }
+
+    /// Labels for the compiler, by identifier, of packages the graph holds
+    /// several copies of.
+    pub fn package_labels(&self) -> FxHashMap<EcoString, (EcoString, EcoString)> {
+        self.graph
+            .node_weights()
+            .filter_map(|package| {
+                let label = self.display_name(package);
+                if label == package.package.0.as_str() {
+                    return None;
+                }
+                let name = package.package.0.clone();
+                Some((package.unique_identifier().ok()?, (name, label.into())))
+            })
+            .collect()
     }
 
     pub fn dependencies_for(

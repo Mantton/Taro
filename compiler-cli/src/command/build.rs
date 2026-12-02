@@ -319,6 +319,7 @@ fn run_package(
     }
 
     let total = graph.ordered_packages().len();
+    *icx.store.package_labels.borrow_mut() = graph.package_labels();
 
     for (index, (package_node, package)) in graph.ordered_packages().enumerate() {
         let is_root = index + 1 == total;
@@ -481,7 +482,8 @@ fn run_package(
                         Err(e) => {
                             eprintln!(
                                 "Compiling – {} (metadata hydrate miss: {})",
-                                package.package.0, e
+                                graph.display_name(package),
+                                e
                             );
                             false
                         }
@@ -491,16 +493,17 @@ fn run_package(
                     if compiler.context.config.debug.timings {
                         eprintln!(
                             "Compiling – {} (metadata miss: {})",
-                            package.package.0, reason
+                            graph.display_name(package),
+                            reason
                         );
                     } else {
-                        eprintln!("Compiling – {}", package.package.0);
+                        eprintln!("Compiling – {}", graph.display_name(package));
                     }
                     false
                 }
             }
         } else {
-            eprintln!("Compiling – {}", package.package.0);
+            eprintln!("Compiling – {}", graph.display_name(package));
             false
         };
 
@@ -1235,6 +1238,7 @@ fn run_package_harness(
     build_runtime(&icx, &project_root, arguments.runtime_path.clone())?;
 
     let total = graph.ordered_packages().len();
+    *icx.store.package_labels.borrow_mut() = graph.package_labels();
 
     for (index, (package_node, package)) in graph.ordered_packages().enumerate() {
         let is_root = index + 1 == total;
@@ -1408,7 +1412,8 @@ fn run_package_harness(
                             } else {
                                 eprintln!(
                                     "Compiling – {} (metadata hydrate miss: {})",
-                                    package.package.0, e
+                                    graph.display_name(package),
+                                    e
                                 );
                             }
                             false
@@ -1434,10 +1439,11 @@ fn run_package_harness(
                     } else if compiler.context.config.debug.timings {
                         eprintln!(
                             "Compiling – {} (metadata miss: {})",
-                            package.package.0, reason
+                            graph.display_name(package),
+                            reason
                         );
                     } else {
-                        eprintln!("Compiling – {}", package.package.0);
+                        eprintln!("Compiling – {}", graph.display_name(package));
                     }
                     false
                 }
@@ -1450,7 +1456,7 @@ fn run_package_harness(
                     package.package.0
                 );
             } else {
-                eprintln!("Compiling – {}", package.package.0);
+                eprintln!("Compiling – {}", graph.display_name(package));
             }
             false
         };

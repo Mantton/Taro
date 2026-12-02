@@ -1,5 +1,9 @@
-version = 3
+version = 4
 generated_by = "taro 0.1.0"
+
+[root.deps.dep]
+node = "d7968af774023372"
+request = "path"
 
 [[package]]
 node = "d7968af774023372"

@@ -1,3 +1,4 @@
+pub mod lines;
 pub mod lockfile;
 pub mod manifest;
 pub mod sync;

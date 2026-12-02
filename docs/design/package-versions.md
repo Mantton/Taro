@@ -1,7 +1,7 @@
 # Package Versions and Dependency Commands
 
-Status: section 1 (Taro versions), the alias rules and the `generated_by` fix are implemented;
-the rest is proposed. Extends `docs/design/package-index.md` (phase 4).
+Status: sections 1 (Taro versions) and 2 (multiple major versions), the alias rules and the
+`generated_by` fix are implemented; the rest is proposed. Extends `docs/design/package-index.md` (phase 4).
 
 This adds three things before 0.1.0: packages declare the Taro version they were written for, one
 project can hold several major versions of a package, and `taro add`, `taro remove` and `taro update`

@@ -93,13 +93,36 @@ resolved again, or is an error under `--locked`.
 
 ## Resolution and Locking
 
-The resolver selects one Git revision per package source that satisfies every
-reachable request. Incompatible requests fail instead of installing multiple
-versions of the same package source.
+A project holds at most one copy of a package per compatible line: the major
+version when it is 1 or more, `0.minor` for `0.x` versions, and `0.0.patch`
+for `0.0.x` versions. Requests on one line share a copy, at the highest
+release that satisfies all of them. Requests on different lines, such as
+`^1` from one package and `^2` from another, get a copy each. Copies are
+separate packages to the compiler, so a type from one copy is not the type of
+the same name from another; build output and type errors name the version
+when a project has several copies of a package. A request that accepts
+several lines (`>=1, <3`) joins the newest one already in use.
 
-`package.lock` records each package's revision, the tag it was selected
-through, a hash of its source tree, its dependencies, and the requests it
-satisfies. Path dependencies are recorded relative to the lockfile, so a
+For packages outside the index, a release is a SemVer tag whose commit
+declares that same `version`; a tag that disagrees with its manifest is an
+error. A `tag`, `branch` or `commit` dependency on a line that also has
+SemVer requests must select a release, and two different fixed commits on one
+line conflict. Dependencies without a `version` share a single line, which
+cannot be combined with SemVer requests for the package.
+
+A root path dependency replaces the copy on its manifest version's line, so
+`{ path = "../dep" }` with version `1.9.0` serves every `^1` request in the
+project, each of which must accept `1.9.0`. One without a `version` replaces
+every copy. Path dependencies are allowed only in the root manifest.
+
+Resolution does not backtrack. When selections keep changing between passes,
+for example two packages whose newer releases each pin an older release of the
+other, it is an error naming the packages; tighten a request to settle it.
+
+`package.lock` records each package's revision and version, the tag it was
+selected through, a hash of its source tree, its dependencies with the
+requests that selected them, and the requests it satisfies. Editing a request
+in any manifest is visible as drift. Path dependencies are recorded relative to the lockfile, so a
 committed lock works in any checkout. Lockfiles from older versions of taro are
 regenerated automatically, except under `--locked` or in CI, which ask for
 `--update-lock`.
