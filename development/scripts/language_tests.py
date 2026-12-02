@@ -583,6 +583,13 @@ def run_tests(
 
 
 def main():
+    # Run as a child of test_all.py, or in CI, stdout is a pipe, which Python
+    # block-buffers: results would arrive about 140 lines at a time.
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(line_buffering=True)
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(line_buffering=True)
+
     start_time = time.perf_counter()
     parser = argparse.ArgumentParser(description="Run Taro language tests")
     parser.add_argument(
