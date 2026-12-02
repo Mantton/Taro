@@ -106,6 +106,16 @@ pub fn handle(arguments: Cli) -> CommandResult {
             })?;
         }
         CliCommand::Package {
+            command: PackageCommand::Graph { path },
+        } => {
+            let graph = crate::package::graph::locked(path)?;
+            let text = serde_json::to_string(&graph).map_err(|error| {
+                eprintln!("error: cannot encode the dependency graph: {error}");
+                ReportedError
+            })?;
+            println!("{text}");
+        }
+        CliCommand::Package {
             command:
                 PackageCommand::Describe {
                     repository,

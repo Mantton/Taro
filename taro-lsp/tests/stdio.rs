@@ -905,6 +905,156 @@ fn sdk_uses_canonical_sources_and_reuses_the_snapshot_after_restart() {
     assert_eq!(fs::read_dir(cache).unwrap().count(), 2);
 }
 
+/// The SDK's `taro` resolves package dependencies; this stands in for it,
+/// printing `graph.json` (or failing like `taro` when `error.txt` exists)
+/// and counting its runs in `calls`.
+#[cfg(unix)]
+fn fake_taro(sdk: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = sdk.join("bin");
+    fs::create_dir_all(&bin).unwrap();
+    let script = bin.join("taro");
+    let home = sdk.display();
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\n\
+             echo \"$*\" >> '{home}/calls'\n\
+             [ \"$TARO_HOME\" = '{home}' ] || {{ echo \"error: TARO_HOME is $TARO_HOME\" >&2; exit 1; }}\n\
+             if [ -f '{home}/error.txt' ]; then cat '{home}/error.txt' >&2; exit 1; fi\n\
+             cat '{home}/graph.json'\n"
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn package_dependencies_come_from_the_sdk_and_are_checked_once() {
+    let fixture = Fixture::new();
+    let root = fixture.root.canonicalize().unwrap();
+    let sdk = root.join("sdk");
+    let runtime = sdk.join("lib/taro/runtime");
+    fs::create_dir_all(&runtime).unwrap();
+    fs::copy(&fixture.facts, runtime.join("target-facts.toml")).unwrap();
+    copy_std(&sdk.join("std"));
+    fake_taro(&sdk);
+
+    let dependency = root.join("dep");
+    fs::create_dir_all(dependency.join("src")).unwrap();
+    fs::write(
+        dependency.join("package.toml"),
+        "[package]\nname = 'github.com/acme/dep'\nkind = 'library'\n",
+    )
+    .unwrap();
+    let library = dependency.join("src/lib.tr");
+    fs::write(&library, "public func depValue() -> int32 { 15 }\n").unwrap();
+    let project = root.join("project");
+    fs::create_dir_all(project.join("src")).unwrap();
+    fs::write(
+        project.join("package.toml"),
+        "[package]\nname = 'github.com/acme/app'\nkind = 'library'\n\n[require]\n'github.com/acme/dep' = { path = '../dep' }\n",
+    )
+    .unwrap();
+    let package = |name: &str, identifier: &str, src: &Path, kind: &str, dependencies: Value| {
+        json!({
+            "name": name, "label": name, "identifier": identifier, "src": src,
+            "kind": kind, "no_std_prelude": false, "path_source": true,
+            "dependencies": dependencies,
+        })
+    };
+    fs::write(
+        sdk.join("graph.json"),
+        json!({
+            "version": 1,
+            "packages": [
+                package("github.com/acme/dep", "dep-0123456789abcdef", &dependency, "library", json!({})),
+                package("github.com/acme/app", "app-0123456789abcdef", &project, "library",
+                    json!({"dep": "dep-0123456789abcdef"})),
+            ],
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let open_path = project.join("src/main.tr");
+    let reset = |revision: u64| {
+        json!({
+            "Analyze": {
+                "stamp": {"generation": 1, "revision": revision},
+                "inputs": {"Reset": {
+                    "root": project,
+                    "documents": {open_path.to_str().unwrap(): "func check() { _ = dep::depValue() }"},
+                }},
+            },
+        })
+    };
+    let mut command = Command::new(env!("CARGO_BIN_EXE_taro-lsp"));
+    command
+        .arg("--worker")
+        .env("TARO_HOME", &sdk)
+        .env("TARO_LSP_CACHE_DIR", root.join("cache"));
+    let calls = || {
+        fs::read_to_string(sdk.join("calls"))
+            .unwrap_or_default()
+            .lines()
+            .count()
+    };
+    let assert_resolved = |reply: Value, ty: Value| {
+        let product = &reply["Finished"]["result"]["Ok"];
+        assert_eq!(product["complete"], true, "{reply}");
+        assert!(
+            product["occurrences"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| {
+                    item["declaration"]["name"] == "depValue"
+                        && item["declaration"]["package"] == "dep-0123456789abcdef"
+                        && item["declaration"]["source"]["path"] == library.to_str().unwrap()
+                        && item["ty"] == ty
+                }),
+            "{product}"
+        );
+    };
+    let mut worker = Session::spawn(&mut command, read_worker);
+    send_worker(&mut worker.input, reset(1));
+    assert_resolved(worker.next(), json!({"Int": "I32"}));
+    assert_eq!(
+        fs::read_to_string(sdk.join("calls")).unwrap(),
+        format!("package graph --path {}\n", project.display())
+    );
+
+    // A reset, which follows any file change, reads the graph again and
+    // checks a path dependency again once its sources changed.
+    fs::write(&library, "public func depValue() -> bool { true }\n").unwrap();
+    send_worker(&mut worker.input, reset(2));
+    assert_resolved(worker.next(), json!("Bool"));
+    assert_eq!(calls(), 2);
+
+    // What stops `taro` from resolving reaches the editor.
+    fs::write(
+        sdk.join("error.txt"),
+        "warning: unrelated\nerror: some dependencies are not downloaded yet; run `taro build` to fetch them\n",
+    )
+    .unwrap();
+    fs::write(project.join("package.lock"), "version = 4\n").unwrap();
+    send_worker(&mut worker.input, reset(3));
+    let reply = worker.next();
+    assert_eq!(
+        reply["Finished"]["result"]["Err"],
+        "some dependencies are not downloaded yet; run `taro build` to fetch them",
+        "{reply}"
+    );
+    assert_eq!(calls(), 3);
+
+    fs::remove_file(sdk.join("error.txt")).unwrap();
+    send_worker(&mut worker.input, reset(4));
+    assert_resolved(worker.next(), json!("Bool"));
+    assert_eq!(calls(), 4);
+}
+
 #[test]
 fn definitions_continue_inside_sdk_sources() {
     let fixture = Fixture::new();
@@ -1316,6 +1466,63 @@ fn a_file_opened_without_a_folder_sees_its_package_and_clears_on_close() {
         json!({ "textDocument": { "uri": main.as_str() } }),
     );
     assert_eq!(server.shutdown_reporting(main.as_str()), Some(Vec::new()));
+}
+
+impl Session<Message> {
+    /// Reads messages until the log names `reason`, returning how many
+    /// times the user was shown it before then.
+    fn shown_before_logging(&self, reason: &str) -> usize {
+        let mut shown = 0;
+        loop {
+            if let Message::Notification(note) = self.next() {
+                let message = note.params["message"].as_str().unwrap_or_default();
+                match note.method.as_str() {
+                    "window/showMessage" if message.contains(reason) => shown += 1,
+                    "window/logMessage" if message.contains(reason) => return shown,
+                    _ => {}
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn reasons_analysis_is_unavailable_are_shown_once_until_it_recovers() {
+    let fixture = Fixture::new();
+    let root = fixture.root.canonicalize().unwrap();
+    let dependency = root.join("dep");
+    fs::create_dir_all(dependency.join("src")).unwrap();
+    fs::write(
+        dependency.join("package.toml"),
+        "[package]\nname = 'github.com/test/dep'\nkind = 'library'\n",
+    )
+    .unwrap();
+    let package = root.join("app");
+    let main_text = "func run() -> int32 { missing }\n";
+    write_package(&package, &[("main.tr", main_text)]);
+    let plain = fs::read_to_string(package.join("package.toml")).unwrap();
+    let requiring = format!("{plain}\n[require]\n'github.com/test/dep' = {{ path = '../dep' }}\n");
+    fs::write(package.join("package.toml"), &requiring).unwrap();
+    let main = as_uri(&package.join("src/main.tr"));
+    let manifest_changed = json!({
+        "changes": [{ "uri": as_uri(&package.join("package.toml")).as_str(), "type": 2 }],
+    });
+
+    // Without an SDK, no package can be resolved.
+    let reason = "package dependencies need an installed Taro SDK";
+    let mut server = Session::spawn(&mut fixture.command(), Message::read);
+    server.initialize(&[&package]);
+    server.open(main.as_str(), main_text);
+    assert_eq!(server.shown_before_logging(reason), 1);
+    server.change(main.as_str(), 2, "func run() -> int32 { missing + 1 }\n");
+    assert_eq!(server.shown_before_logging(reason), 0);
+
+    fs::write(package.join("package.toml"), &plain).unwrap();
+    server.notify("workspace/didChangeWatchedFiles", manifest_changed.clone());
+    server.diagnostics(main.as_str(), |items| !items.is_empty());
+    fs::write(package.join("package.toml"), &requiring).unwrap();
+    server.notify("workspace/didChangeWatchedFiles", manifest_changed);
+    assert_eq!(server.shown_before_logging(reason), 1);
 }
 
 #[test]

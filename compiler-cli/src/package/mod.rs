@@ -1,4 +1,5 @@
 pub mod deps;
+pub mod graph;
 pub mod lines;
 pub mod lockfile;
 pub mod manifest;

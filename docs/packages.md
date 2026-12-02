@@ -167,6 +167,11 @@ They refuse only an explicit `--locked`; `CI` does not stop them. A command
 holds a lock on the project while it works, and builds never read the two
 files halfway through one.
 
+The language server reads the same lockfile and installed sources, offline.
+After editing `package.toml` by hand, run `taro build` (or `taro update`) so
+the editor sees the new dependencies; a dependency command already leaves
+them ready.
+
 ### The Package Index
 
 The package index lists published releases of public `github.com` packages:

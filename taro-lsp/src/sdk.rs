@@ -74,6 +74,9 @@ pub fn std_root(home: &Path) -> io::Result<PathBuf> {
 }
 
 pub struct Sdk {
+    pub home: PathBuf,
+    /// Resolves package dependencies for the projects this SDK analyzes.
+    pub taro: PathBuf,
     pub std: PathBuf,
     runtime: PathBuf,
     cache: Option<PathBuf>,
@@ -82,6 +85,10 @@ pub struct Sdk {
 impl Sdk {
     pub fn load(home: &Path) -> io::Result<Self> {
         Ok(Self {
+            home: home.to_path_buf(),
+            taro: home
+                .join("bin")
+                .join(format!("taro{}", env::consts::EXE_SUFFIX)),
             std: std_root(home)?,
             runtime: home.join("lib/taro/runtime"),
             cache: cache_directory(),

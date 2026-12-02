@@ -248,13 +248,13 @@ pub(crate) fn std_digest(root: &Path) -> io::Result<String> {
             if io::copy(&mut File::open(path)?, hasher)? != metadata.len() {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "standard-library input changed",
+                    "source input changed while reading it",
                 ));
             }
         } else {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidData,
-                "expected regular standard-library sources",
+                "expected regular source files",
             ));
         }
         Ok(())
@@ -289,7 +289,7 @@ fn copy_tree(source: &Path, destination: &Path) -> io::Result<()> {
     } else {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "expected regular standard-library sources",
+            "expected regular source files",
         ));
     }
     Ok(())
