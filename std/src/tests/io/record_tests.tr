@@ -1,0 +1,31 @@
+import std::bytes::Buffer
+import std::io::{BufReader, Reader, limitReader, multiReader, readToString, teeReader}
+import std::iter::Iterator
+import std::testing::{assertEqual, assertTrue}
+
+@test
+func delimitedRecordsAndInvalidUtf8() {
+    var reader = BufReader[Buffer]::new(Buffer::new("a\r\n\nlast\r"))
+    lines := reader.lines()
+    assertEqual(lines.next().unwrap().unwrap(), "a", "CRLF")
+    assertEqual(lines.next().unwrap().unwrap(), "", "blank line")
+    assertEqual(lines.next().unwrap().unwrap(), "last\r", "final CR")
+    assertTrue(lines.next().isNone(), "EOF")
+    var data: [uint8; 3] = [0xff_u8, 10_u8, 65_u8]
+    var bad = BufReader[Buffer]::new(Buffer::new(data.asSpan()))
+    cursor := bad.lines()
+    assertTrue(cursor.next().unwrap().isErr() && cursor.next().isNone(), "one decoding error")
+    var binary = BufReader[Buffer]::new(Buffer::new("a,,"))
+    fields := binary.split(44_u8)
+    assertEqual(fields.next().unwrap().unwrap().len(), 1 as usize, "first field")
+    assertTrue(fields.next().unwrap().unwrap().isEmpty() && fields.next().isNone(), "empty field then EOF")
+}
+
+@test
+func composedReadersRespectLimits() {
+    sink := Buffer::new()
+    var inputs: [any Reader] = [Buffer::new("a"), Buffer::new(""), Buffer::new("bcd")]
+    stream := teeReader(limitReader(multiReader(inputs), 3), sink)
+    assertEqual(readToString(stream).unwrap(), "abc", "ordered bounded stream")
+    assertEqual(sink.toString(), "abc", "only consumed bytes mirrored")
+}

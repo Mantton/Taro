@@ -1,0 +1,76 @@
+import std::collections::List
+import std::iter::{Iterable, Iterator}
+import std::optional::Optional
+import std::result::Result
+
+/// Single-pass records from a borrowed buffered reader. EOF and errors fuse
+/// the cursor. Dropping it leaves the reader at the next unread byte.
+public final class Records[R: Reader, T] {
+    reader: &BufReader[R]
+    delimiter: uint8
+    decode: (List[uint8], bool) -> Result[T, Error]
+    ended: bool
+}
+
+extend[R: Reader, T] Records[R, T] {
+    init(_ reader: &BufReader[R], _ delimiter: uint8, _ decode: (List[uint8], bool) -> Result[T, Error]) {
+        self.reader = reader
+        self.delimiter = delimiter
+        self.decode = decode
+        self.ended = false
+    }
+}
+
+conform[R: Reader, T] Records[R, T] to Iterator {
+    type Element = Result[T, Error]
+    public func next() -> Optional[Self::Element] {
+        if self.ended { return .none }
+        bytes := match self.reader.readUntil(self.delimiter) {
+            case .err(error) => { self.ended = true; return .some(.err(error)) }
+            case .ok(value) => value
+        }
+        if bytes.isEmpty() { self.ended = true; return .none }
+        terminated := bytes.last().unwrap() == self.delimiter
+        if terminated { _ = bytes.pop() } else { self.ended = true }
+        value := self.decode(bytes, terminated)
+        if value.isErr() { self.ended = true }
+        return .some(value)
+    }
+}
+
+conform[R: Reader, T] Records[R, T] to Iterable {
+    type Iterator = Records[R, T]
+    type Element = Result[T, Error]
+    public func iter() -> Self::Iterator { self }
+}
+
+func rawRecord(_ bytes: List[uint8], _ terminated: bool) -> Result[List[uint8], Error] {
+    _ = terminated
+    return .ok(bytes)
+}
+
+func textRecord(_ bytes: List[uint8], _ terminated: bool) -> Result[string, Error] {
+    if terminated && bytes.last() == .some(13_u8) { _ = bytes.pop() }
+    text := std::string::stringFromBytes(bytes.asSpan())
+    var i: usize = 0
+    while i < text.byteLen() {
+        var (_, width) = text.decodeRune(i)
+        if width == 1 && text.byteAt(i) >= 128_u8 {
+            return .err(Error::new(.invalidData).withOperation("decode line"))
+        }
+        i += width
+    }
+    return .ok(text)
+}
+
+extend[R: Reader] &BufReader[R] {
+    /// Strict UTF-8 lines with LF or CRLF removed. A lone final CR is data.
+    public func lines() -> Records[R, string] {
+        Records[R, string](self, 10_u8, textRecord)
+    }
+
+    /// Remove one delimiter per record. A terminal delimiter adds no empty record.
+    public func split(_ delimiter: uint8) -> Records[R, List[uint8]] {
+        Records[R, List[uint8]](self, delimiter, rawRecord)
+    }
+}
