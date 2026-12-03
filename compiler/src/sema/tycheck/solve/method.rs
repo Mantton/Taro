@@ -230,7 +230,7 @@ impl<'ctx> ConstraintSolver<'ctx> {
             result_ty: data.result,
             arguments,
             skip_labels,
-            input_only_selection,
+            input_only_receiver: input_only_selection.then_some(data.receiver),
         }
     }
 
@@ -558,7 +558,7 @@ impl<'ctx> ConstraintSolver<'ctx> {
                             result_ty: *result,
                             arguments: arguments.clone(),
                             skip_labels: false,
-                            input_only_selection: false,
+                            input_only_receiver: None,
                         }),
                     };
 

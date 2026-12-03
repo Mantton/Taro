@@ -1600,7 +1600,7 @@ impl<'ctx> Checker<'ctx> {
             result_ty,
             arguments: apply_arguments,
             skip_labels: false,
-            input_only_selection: false,
+            input_only_receiver: None,
         };
         cs.add_goal(Goal::Apply(data), expression.span);
 
@@ -2456,7 +2456,7 @@ impl<'ctx> Checker<'ctx> {
                             result_ty,
                             arguments: apply_arguments,
                             skip_labels: false,
-                            input_only_selection: false,
+                            input_only_receiver: None,
                         };
                         cs.add_goal(Goal::Apply(data), expression.span);
 

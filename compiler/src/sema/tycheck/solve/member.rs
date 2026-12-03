@@ -178,7 +178,7 @@ impl<'ctx> ConstraintSolver<'ctx> {
                             span,
                         }],
                         skip_labels: false,
-                        input_only_selection: false,
+                        input_only_receiver: None,
                     }),
                 };
 
@@ -540,7 +540,7 @@ impl<'ctx> ConstraintSolver<'ctx> {
                     span,
                 }],
                 skip_labels: false,
-                input_only_selection: false,
+                input_only_receiver: None,
             }),
         };
         Some(SolverResult::Solved(vec![bind, apply]))

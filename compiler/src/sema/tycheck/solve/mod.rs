@@ -1599,26 +1599,46 @@ impl<'ctx> ConstraintSolver<'ctx> {
     }
 
     fn fork_for_probe(&self, binding_node: Option<NodeID>) -> ConstraintSolver<'ctx> {
-        let mut obligations = self.obligations.clone();
-        for obligation in &mut obligations {
-            if let Goal::Apply(data) = &mut obligation.goal
-                && data.input_only_selection
-                && Some(data.call_node_id) == binding_node
-            {
-                data.result_ty = self.icx.next_ty_var(data.call_span);
-                data.input_only_selection = false;
-            }
-        }
-        ConstraintSolver {
-            obligations,
-            // Retry pending producers in the probe. Its argument coercions
-            // can then see the same result types as the enclosing solve.
-            deferred: self
+        // This also excludes open integer/float literals and associated types.
+        let concrete = |ty| {
+            !crate::sema::tycheck::utils::unresolved::contains_unresolved_generics(
+                self.icx.resolve_vars_if_possible(ty),
+            )
+        };
+        // A restricted call with concrete inputs can rank its candidates
+        // without rechecking every later lookup in the block. With open
+        // inputs, keep their producers available in the enclosing queues.
+        // Method lookup queues the binding disjunction immediately before its Apply.
+        let (mut obligations, deferred) = if let Some(obligation) = self.obligations.front()
+            && let Goal::Apply(apply) = &obligation.goal
+            && Some(apply.call_node_id) == binding_node
+            && apply.input_only_receiver.is_some_and(concrete)
+            && apply.arguments.iter().skip(1).all(|arg| {
+                arg.deferred_return_scope.is_none() && concrete(arg.ty)
+            })
+        {
+            (VecDeque::from([obligation.clone()]), VecDeque::new())
+        } else {
+            let producers = self
                 .deferred
                 .iter()
                 .filter(|obligation| lookup_result(&obligation.goal).is_some())
                 .cloned()
-                .collect(),
+                .collect();
+            (self.obligations.clone(), producers)
+        };
+        for obligation in &mut obligations {
+            if let Goal::Apply(data) = &mut obligation.goal
+                && data.input_only_receiver.is_some()
+                && Some(data.call_node_id) == binding_node
+            {
+                data.result_ty = self.icx.next_ty_var(data.call_span);
+                data.input_only_receiver = None;
+            }
+        }
+        ConstraintSolver {
+            obligations,
+            deferred,
             ..self.fork_for_lookup()
         }
     }
