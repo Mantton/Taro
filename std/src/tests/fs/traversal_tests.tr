@@ -1,0 +1,30 @@
+import std::collections::List
+import std::fs::{createTempDir, createDir, glob, symlink, walkDir, writeString}
+import std::path::join
+import std::testing::{assertEqual, assertTrue}
+
+@cfg(family("unix"))
+@test
+func sortedWalkAndGlob() {
+    temp := createTempDir().unwrap()
+    root := temp.path()
+    a := join(root, "a")
+    b := join(root, "b")
+    createDir(b).unwrap()
+    createDir(a).unwrap()
+    writeString(join(a, "1.tr"), "").unwrap()
+    writeString(join(b, "2.tr"), "").unwrap()
+    symlink(root, join(root, "link")).unwrap()
+    names := List[string]::new()
+    walkDir(root) { entry =>
+        names.append(entry.name())
+        if entry.name() == "a" || !entry.isDirectory() { .skipDirectory } else { .continueWalking }
+    }.unwrap()
+    assertEqual(names, [std::path::base(root), "a", "b", "2.tr", "link"], "sorted preorder with pruning and a symlink cycle")
+    assertEqual(glob(join(root, "[ab]/*.tr")).unwrap(), [join(a, "1.tr"), join(b, "2.tr")], "sorted expansion")
+    assertEqual(glob(root + "/a\\/1.tr").unwrap(), [join(a, "1.tr")], "escaped separator agrees with lexical matcher")
+    assertTrue(glob(join(root, "missing/*.tr")).unwrap().isEmpty(), "no matching directory")
+    assertTrue(glob(join(root, "missing/[")).isErr(), "early pattern validation")
+    assertTrue(walkDir(join(root, "absent")) { _ => .continueWalking }.isErr(), "missing root reported")
+    temp.close().unwrap()
+}

@@ -1,0 +1,104 @@
+import std::collections::List
+import std::io::Error
+import std::ops::{Fn, PartialEq}
+import std::path::posix::compilePattern
+import std::result::Result
+
+public type WalkError = Error
+public enum WalkAction: PartialEq {
+    case continueWalking
+    case skipDirectory
+}
+
+func inspectEntry(_ path: string) -> Result[DirEntry, Error] {
+    info := symlinkMetadata(path)!
+    return .ok(DirEntry { nameValue: std::path::base(path), pathValue: path, fileTypeValue: info.fileType() })
+}
+
+/// Visit the root, then each directory's children in filename byte order.
+/// Symlinks are leaves. Returning skipDirectory for a file has no effect.
+@cfg(family("unix"))
+public func walkDir[F: Fn(DirEntry) -> WalkAction](_ root: string, _ visit: F) -> Result[(), WalkError] {
+    pending := List[DirEntry]::new()
+    pending.append(inspectEntry(root)!)
+    while var next = pending.pop() {
+        var entry = next
+        if entry.fileType() == .other { entry = inspectEntry(entry.path())! }
+        action := visit(entry)
+        if action == .skipDirectory || !entry.isDirectory() { continue }
+        children := List[DirEntry]::new()
+        stream := readDir(entry.path())!
+        for item in stream {
+            var child = item!
+            child.pathValue = childPath(entry.path(), child.name())
+            children.append(child)
+        }
+        children.sortByKey { it.name() }
+        while var child = children.pop() { pending.append(child) }
+    }
+    return .ok(())
+}
+
+// Keep '..' lexical until the OS resolves it, including across symlinks.
+func childPath(_ parent: string, _ name: string) -> string {
+    if parent.isEmpty() { return name }
+    if parent.endsWith("/") { return parent + name }
+    return parent + "/" + name
+}
+
+func missingComponent(_ error: Error) -> bool {
+    error.isKind(.notFound) || error.isKind(.notADirectory)
+}
+
+/// Expand a POSIX path pattern. Validate all components before reading any
+/// directory. Literal prefixes use metadata lookups, so traversing them does
+/// not require directory-listing permissions. A final slash requires a directory.
+@cfg(family("unix"))
+public func glob(_ pattern: string) -> Result[List[string], Error] {
+    var paths = List[string]::new()
+    if pattern.isEmpty() { return .ok(paths) }
+    compiled := match compilePattern(pattern) {
+        case .ok(value) => value
+        case .err(_) => return .err(Error::new(.invalidInput).withOperation("glob").withPath(pattern))
+    }
+    absolute := pattern.startsWith("/") || pattern.startsWith("\\/")
+    paths.append(if absolute { "/" } else { "" })
+    for part in compiled.segments() {
+        next := List[string]::new()
+        for parent in paths {
+            if var literal = part.literal {
+                path := childPath(parent, literal)
+                match symlinkMetadata(path) {
+                    case .ok(_) => next.append(path)
+                    case .err(error) if missingComponent(error) => {}
+                    case .err(error) => return .err(error)
+                }
+            } else {
+                directory := if parent.isEmpty() { "." } else { parent }
+                stream := match readDir(directory) {
+                    case .ok(value) => value
+                    case .err(error) if missingComponent(error) => continue
+                    case .err(error) => return .err(error)
+                }
+                for result in stream {
+                    entry := result!
+                    if part.acceptsName(entry.name()) { next.append(childPath(parent, entry.name())) }
+                }
+            }
+        }
+        paths = next
+    }
+    if pattern.endsWith("/") {
+        dirs := List[string]::new()
+        for path in paths {
+            match metadata(path) {
+                case .ok(info) => { if info.isDirectory() { dirs.append(path) } }
+                case .err(error) if missingComponent(error) => {}
+                case .err(error) => return .err(error)
+            }
+        }
+        paths = dirs
+    }
+    paths.sort()
+    return .ok(paths)
+}
