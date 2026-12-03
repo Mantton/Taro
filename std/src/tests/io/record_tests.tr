@@ -29,3 +29,29 @@ func composedReadersRespectLimits() {
     assertEqual(readToString(stream).unwrap(), "abc", "ordered bounded stream")
     assertEqual(sink.toString(), "abc", "only consumed bytes mirrored")
 }
+
+@test
+func teeWritesThroughBorrowedBufferedSink() {
+    sink := Buffer::new()
+    var audit = std::io::BufWriter[Buffer]::new(sink)
+    observed := teeReader(Buffer::new("audit"), &audit)
+    assertEqual(readToString(observed).unwrap(), "audit", "read through tee")
+    assertEqual(sink.toString(), "", "tee leaves buffered sink pending")
+    std::io::Writer::flush(&audit).unwrap()
+    assertEqual(sink.toString(), "audit", "caller flushes the very same writer")
+}
+
+struct OverwritingSink {}
+conform OverwritingSink to std::io::Writer {
+    public func write(_ buf: std::mem::Span[uint8]) -> std::result::Result[usize, std::io::Error] {
+        buf[0] = 0
+        return .ok(1)
+    }
+    public func flush() -> std::result::Result[(), std::io::Error] { .ok(()) }
+}
+
+@test
+func teeIsolatesCallerBufferFromShortWritingSink() {
+    stream := teeReader(Buffer::new("abc"), OverwritingSink {})
+    assertEqual(readToString(stream).unwrap(), "abc", "sink writes cannot change returned bytes")
+}
