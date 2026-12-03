@@ -1,0 +1,141 @@
+import std::collections::List
+import std::optional::Optional
+import std::result::Result
+import std::string::Builder
+
+/// Byte offset of an invalid escape, character class or reversed range.
+public struct PatternError { public offset: usize }
+
+struct ByteRange { first: uint8; last: uint8 }
+enum Token {
+    case literal(uint8)
+    case anyByte
+    case star
+    case byteClass(List[ByteRange], bool)
+}
+
+func accepts(_ token: Token, _ b: uint8) -> bool {
+    match token {
+        case .literal(value) => return b == value
+        case .anyByte => return b != 47
+        case .star => return b != 47
+        case .byteClass(ranges, negated) => {
+            if b == 47 { return false }
+            for range in ranges {
+                if range.first <= b && b <= range.last { return !negated }
+            }
+            return negated
+        }
+    }
+}
+
+func literalByte(_ pattern: string, _ index: &usize) -> Result[uint8, PatternError] {
+    if pattern.byteAt(*index) == 92 { *index += 1 }
+    if *index == pattern.byteLen() { return .err(PatternError { offset: *index - 1 }) }
+    value := pattern.byteAt(*index)
+    *index += 1
+    return .ok(value)
+}
+
+func parseClass(_ pattern: string, _ index: &usize) -> Result[Token, PatternError] {
+    start := *index - 1
+    var negated = false
+    if *index < pattern.byteLen() {
+        b := pattern.byteAt(*index)
+        negated = b == 94 || b == 33
+        if negated { *index += 1 }
+    }
+    ranges := List[ByteRange]::new()
+    while *index < pattern.byteLen() && pattern.byteAt(*index) != 93 {
+        first := literalByte(pattern, index)!
+        var last = first
+        if *index + 1 < pattern.byteLen() && pattern.byteAt(*index) == 45 && pattern.byteAt(*index + 1) != 93 {
+            *index += 1
+            last = literalByte(pattern, index)!
+            if last < first { return .err(PatternError { offset: *index - 1 }) }
+        }
+        ranges.append(ByteRange { first, last })
+    }
+    if *index == pattern.byteLen() || ranges.isEmpty() { return .err(PatternError { offset: start }) }
+    *index += 1
+    return .ok(.byteClass(ranges, negated))
+}
+
+internal struct Pattern { tokens: List[Token]; internal literal: Optional[string] }
+
+internal func compilePattern(_ pattern: string) -> Result[Pattern, PatternError] {
+    tokens := List[Token]::new()
+    var i: usize = 0
+    while i < pattern.byteLen() {
+        b := pattern.byteAt(i)
+        if b == 42 { tokens.append(.star); i += 1 }
+        else if b == 63 { tokens.append(.anyByte); i += 1 }
+        else if b == 91 { i += 1; tokens.append(parseClass(pattern, &i)!) }
+        else {
+            value := literalByte(pattern, &i)!
+            tokens.append(.literal(value))
+        }
+    }
+    return .ok(Pattern::fromTokens(tokens))
+}
+
+extend Pattern {
+    static func fromTokens(_ tokens: List[Token]) -> Self {
+        text := Builder::new()
+        for token in tokens {
+            match token {
+                case .literal(value) => text.writeByte(value)
+                case _ => return Pattern { tokens, literal: .none }
+            }
+        }
+        return Pattern { tokens, literal: .some(text.toString()) }
+    }
+
+    // Split parsed tokens so escaped separators and separators inside classes
+    // have the same meaning for glob expansion as for lexical matching.
+    internal func segments() -> List[Pattern] {
+        parts := List[Pattern]::new()
+        var part = List[Token]::new()
+        for token in self.tokens {
+            match token {
+                case .literal(b) if b == 47 => {
+                    if !part.isEmpty() { parts.append(Pattern::fromTokens(part)) }
+                    part = List[Token]::new()
+                }
+                case _ => part.append(token)
+            }
+        }
+        if !part.isEmpty() { parts.append(Pattern::fromTokens(part)) }
+        return parts
+    }
+
+    // Each prefix length is reachable exactly when the tokens seen so far
+    // match that prefix. Star can reuse the preceding cell in its own row.
+    internal func acceptsName(_ name: string) -> bool {
+        if var exact = self.literal { return exact == name }
+        reachable := List[bool]::repeating(false, count: name.byteLen() + 1)
+        reachable[0] = true
+        for token in self.tokens {
+            var diagonal = reachable[0]
+            star := match token {
+                case .star => true
+                case _ => false
+            }
+            if !star { reachable[0] = false }
+            for i in (0 as usize)..name.byteLen() {
+                old := reachable[i + 1]
+                b := name.byteAt(i)
+                reachable[i + 1] = if star { old || (b != 47 && reachable[i]) } else { diagonal && accepts(token, b) }
+                diagonal = old
+            }
+        }
+        return reachable[name.byteLen()]
+    }
+}
+
+/// Match the entire byte string. *, ?, and bracket ranges never consume '/'.
+/// Backslash quotes one byte. [!...] and [^...] complement a byte class.
+public func matches(_ pattern: string, _ name: string) -> Result[bool, PatternError] {
+    compiled := compilePattern(pattern)!
+    return .ok(compiled.acceptsName(name))
+}

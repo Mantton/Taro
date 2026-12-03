@@ -1,0 +1,16 @@
+import std::path::posix::matches
+import std::testing::{assertTrue, assertEqual}
+
+@test
+func wildcardByteBoundariesAndMalformedPatterns() {
+    assertTrue(matches("[a-z]?*.tr", "a0.tr").unwrap(), "class and empty star")
+    assertTrue(matches("a\\*b", "a*b").unwrap(), "escaped literal")
+    assertTrue(!matches("a*b", "a/b").unwrap(), "separator boundary")
+    assertTrue(!matches("[!x]", "/").unwrap(), "negated class excludes separator")
+    assertTrue(matches("x/[!a-c]", "x/z").unwrap(), "separate components")
+    assertTrue(matches("a*b*c", "abbbc").unwrap(), "multiple stars")
+    assertTrue(matches("[]", "x").isErr(), "empty class")
+    assertTrue(matches("x[z-a]", "unrelated").isErr(), "validate unmatched tail")
+    assertTrue(matches("abc\\", "").isErr(), "dangling escape")
+    assertEqual(matches("??", "é").unwrap(), true, "match native filename bytes")
+}
