@@ -20,6 +20,8 @@ import std::path::posix::*
 export std::path::posix::{
     SEPARATOR,
     RelativeError,
+    PatternError,
+    matches,
     isSeparator,
     normalizeSeparators,
     isAbsolute,
