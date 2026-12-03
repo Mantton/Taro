@@ -25,7 +25,6 @@ public interface Iterator {
     func next() -> Optional[Self::Element]
     func closeIterator() {}
 
-
     /// Lazily skip absent results, preserving the inner cursor's progress.
     func filterMap[B, F: Fn(Self::Element) -> Optional[B]](_ f: F) -> OptionalMapIterator[Self::Element, B, Self, F] {
         OptionalMapIterator[Self::Element, B, Self, F](self, f, false)
@@ -36,6 +35,7 @@ public interface Iterator {
         OptionalMapIterator[Self::Element, B, Self, F](self, f, true)
     }
 
+    /// Stop at the first present result. Subsequent input stays in the source cursor.
     func findMap[B, F: Fn(Self::Element) -> Optional[B]](_ f: F) -> Optional[B] {
         while var item = self.next() {
             if var value = f(item) { return .some(value) }
@@ -328,7 +328,8 @@ public interface Iterable {
     }
 
 
-    /// Sum in traversal order using the element's ordinary arithmetic.
+    /// Sum in traversal order. Empty sources yield zero. Integer sums and
+    /// products follow the active overflow-check setting.
     func sum() -> Self::Element where Self::Element: std::ops::Numeric {
         return self.fold(numericZero[Self::Element]()) { a, b => a + b }
     }
@@ -345,6 +346,7 @@ public interface Iterable {
         result
     }
 
+    /// Collect source elements whose zero-based index and value pass the predicate.
     func filterIndexed[F: Fn(usize, Self::Element) -> bool](_ keep: F) -> List[Self::Element] {
         var result = List[Self::Element]::new()
         for (index, item) in enumerate(self) {
@@ -353,6 +355,7 @@ public interface Iterable {
         result
     }
 
+    /// Pass the zero-based index, previous accumulator, and current element to step.
     func foldIndexed[B, F: Fn(usize, B, Self::Element) -> B](_ initial: B, _ step: F) -> B {
         var acc = initial
         for (index, item) in enumerate(self) { acc = step(index, acc, item) }
@@ -367,6 +370,8 @@ public interface Iterable {
         result
     }
 
+    /// Seed with the first element and collect each intermediate result.
+    /// An empty source yields an empty list.
     func runningReduce[F: Fn(Self::Element, Self::Element) -> Self::Element](_ step: F) -> List[Self::Element] {
         cursor := self.iter()
         guard var acc = cursor.next() else { return [] }
@@ -1460,4 +1465,3 @@ conform[Element] AsyncGenerator[Element] to Closeable {
 func numericZero[T: std::ops::Numeric]() -> T { T::zero() }
 
 func numericOne[T: std::ops::Numeric]() -> T { T::one() }
-
