@@ -1,0 +1,60 @@
+import std::bytes::Buffer
+import std::encoding::csv::{Reader, Writer}
+import std::testing::{assertEqual, assertTrue}
+
+@test
+func delimitedQuotedRecordsRoundTrip() {
+    input := Buffer::new("\r\nname,notes\r\nx,\"one, \"\"two\"\"\r\nthree\"\r\ny,")
+    reader := Reader::new(input)
+    header := reader.read().unwrap().unwrap()
+    assertEqual(header, ["name", "notes"], "header")
+    rows := reader.readAll().unwrap()
+    assertEqual(rows[0], ["x", "one, \"two\"\nthree"], "quoted newline, comma and escaped quote")
+    assertEqual(rows[1], ["y", ""], "trailing empty column at EOF")
+    assertTrue(reader.read().unwrap().isNone(), "fused EOF")
+    sink := Buffer::new()
+    writer := Writer::new(sink)
+    writer.write(header).unwrap()
+    writer.writeAll(rows).unwrap()
+    writer.write([""]).unwrap()
+    writer.flush().unwrap()
+    round := Reader::new(sink, variableWidth: true).readAll().unwrap()
+    assertEqual(round.len(), 4 as usize, "variable-width output")
+    assertEqual(round[1], rows[0], "quoted output round trip")
+    assertEqual(round[3], [""], "single empty cell is a record")
+}
+
+@test
+func csvErrorsCarryPositions() {
+    reader := Reader::new(Buffer::new("a,b\n\"multi\nline\"\n"))
+    _ = reader.read().unwrap()
+    match reader.read() {
+        case .err(.fieldCount(record, expected, actual)) => {
+            assertEqual(record, 2 as usize, "logical record")
+            assertEqual(expected, 2 as usize, "inferred width")
+            assertEqual(actual, 1 as usize, "observed width")
+        }
+        case _ => std::testing::fail("expected a width mismatch")
+    }
+    for input in ["\"unterminated", "a\"b", "\"a\"b"] {
+        assertTrue(Reader::new(Buffer::new(input)).read().isErr(), "invalid quoting")
+    }
+}
+
+struct FailedSink {}
+conform FailedSink to std::io::Writer {
+    public func write(_ buf: std::mem::Span[uint8]) -> std::result::Result[usize, std::io::Error] {
+        _ = buf
+        return .err(std::io::Error::new(.storageFull))
+    }
+    public func flush() -> std::result::Result[(), std::io::Error] { .ok(()) }
+}
+
+@test
+func csvWriterPreservesOutputFailure() {
+    writer := Writer::new(FailedSink {})
+    writer.write(["short"]).unwrap()
+    assertTrue(writer.flush().unwrapErr().isKind(.storageFull), "surface buffered write error")
+    assertTrue(writer.writeAll([]).isErr(), "empty batch retains failure")
+    assertTrue(writer.write(["another"]).isErr(), "no writes after partial output")
+}
