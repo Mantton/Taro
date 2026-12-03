@@ -1,0 +1,59 @@
+import std::collections::List
+import std::mem::Span
+import std::result::Result
+
+public final class LimitedReader[R: Reader] { inner: R; remaining: usize }
+extend[R: Reader] LimitedReader[R] {
+    init(_ inner: R, _ remaining: usize) { self.inner = inner; self.remaining = remaining }
+}
+
+/// Exposes EOF after at most limit bytes. The source remains available to its owner.
+public func limitReader[R: Reader](_ reader: R, _ limit: usize) -> LimitedReader[R] {
+    LimitedReader[R](reader, limit)
+}
+
+conform[R: Reader] LimitedReader[R] to Reader {
+    public func read(_ buf: Span[uint8]) -> Result[usize, Error] {
+        limit := std::math::min(buf.len(), self.remaining)
+        if limit == 0 { return .ok(0) }
+        count := self.inner.read(buf.slice(0, limit))!
+        self.remaining -= count
+        return .ok(count)
+    }
+}
+
+public final class MultiReader { sources: List[any Reader]; index: usize }
+extend MultiReader {
+    init(_ sources: List[any Reader]) { self.sources = sources.copy(); self.index = 0 }
+}
+
+/// Concatenate heterogeneous readers in the supplied order.
+public func multiReader(_ sources: List[any Reader]) -> MultiReader { MultiReader(sources) }
+
+conform MultiReader to Reader {
+    public func read(_ buf: Span[uint8]) -> Result[usize, Error] {
+        if buf.isEmpty() { return .ok(0) }
+        while self.index < self.sources.len() {
+            count := self.sources[self.index].read(buf)!
+            if count != 0 { return .ok(count) }
+            self.index += 1
+        }
+        return .ok(0)
+    }
+}
+
+public struct TeeReader[R: Reader, W: Writer] { internal inner: R; internal sink: W }
+
+/// Mirror consumed bytes to the supplied writer, handling short writes.
+/// The caller owns flushing and closing the sink. A sink error cannot rewind the source.
+public func teeReader[R: Reader, W: Writer](_ reader: R, _ writer: W) -> TeeReader[R, W] {
+    TeeReader[R, W] { inner: reader, sink: writer }
+}
+
+conform[R: Reader, W: Writer] TeeReader[R, W] to Reader {
+    public func read(_ buf: Span[uint8]) -> Result[usize, Error] {
+        count := self.inner.read(buf)!
+        writeAll(self.sink, buf.slice(0, count))!
+        return .ok(count)
+    }
+}
