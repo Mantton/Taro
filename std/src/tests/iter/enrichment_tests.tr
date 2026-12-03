@@ -43,3 +43,28 @@ func optionalTransformsShareProgressAndFuseAtSeparator() {
     assertEqual(odds, [1, 3], "filter skips absent values")
     assertEqual(nums.iter().findMap(odd).unwrap(), 1, "first success")
 }
+
+@cfg(profile("debug"))
+@test
+@expectPanic("attempt to add with overflow")
+func numericReductionSumOverflow() {
+    var ns: List[uint8] = [255, 1]
+    _ = ns.sum()
+}
+
+@cfg(profile("debug"))
+@test
+@expectPanic("attempt to multiply with overflow")
+func numericReductionProductOverflow() {
+    var ns: List[uint8] = [128, 2]
+    _ = ns.product()
+}
+
+@cfg(profile("release"))
+@test
+func numericReductionsWrapByDefaultInRelease() {
+    var addends: List[uint8] = [255, 1]
+    var factors: List[uint8] = [128, 2]
+    assertEqual(addends.sum(), 0_u8, "sum wraps")
+    assertEqual(factors.product(), 0_u8, "product wraps")
+}
