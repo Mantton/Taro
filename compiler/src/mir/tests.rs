@@ -1,6 +1,22 @@
 use super::{BasicBlockId, CallUnwindAction, LocalId, Operand, Place, TerminatorKind};
 
 #[test]
+fn lowers_short_circuit_expressions_assigned_to_a_local() {
+    let diagnostics = crate::test_support::analyze_script_mir_diagnostics(
+        r#"
+func assign(_ lhs: bool, _ rhs: bool) -> bool {
+    var value = false
+    value = lhs || rhs
+    value = value && lhs
+    return value
+}
+func main() {}
+"#,
+    );
+    assert!(diagnostics.is_empty(), "{diagnostics:#?}");
+}
+
+#[test]
 fn dead_local_compaction_preserves_projected_uses_and_copy_modifiers() {
     use super::test_support::{minimal_body, push_temp, with_test_gcx};
     use super::{CopyModifiers, PlaceElem, Rvalue, Statement, StatementKind};

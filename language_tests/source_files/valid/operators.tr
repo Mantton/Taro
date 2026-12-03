@@ -123,6 +123,26 @@ func testShortCircuitSideEffects() {
     assert(f == false, "|| false,false should be false")
 }
 
+func countedBool(_ calls: &int32, _ value: bool) -> bool {
+    *calls += 1
+    return value
+}
+
+func testShortCircuitAssignment() {
+    var calls: int32 = 0
+    var value = false
+
+    value = value && mustNotCall()
+    assert(!value, "false && skips the RHS")
+    value = value || countedBool(&calls, true)
+    assert(value && calls == 1, "false || evaluates the RHS once")
+
+    value = value || mustNotCall()
+    assert(value, "true || skips the RHS")
+    value = value && countedBool(&calls, false)
+    assert(!value && calls == 2, "true && evaluates the RHS once")
+}
+
 func testTernaryPrecedenceBasic() {
     a := true ? 1 : 2
     b := false ? 10 : 20
@@ -138,6 +158,7 @@ func main() {
     testCompoundAssignmentMatrix()
     testOverloadedCompoundAssignmentMatrix()
     testShortCircuitSideEffects()
+    testShortCircuitAssignment()
     testTernaryPrecedenceBasic()
 
     std::print("PASS: operators\n")
