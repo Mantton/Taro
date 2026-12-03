@@ -14,3 +14,14 @@ func wildcardByteBoundariesAndMalformedPatterns() {
     assertTrue(matches("abc\\", "").isErr(), "dangling escape")
     assertEqual(matches("??", "é").unwrap(), true, "match native filename bytes")
 }
+
+@test
+func bracketClassesRejectNonAsciiBytes() {
+    assertEqual(matches("[é]", "é").unwrapErr().offset, 1 as usize, "UTF-8 class member")
+    assertEqual(matches("[é]*", "è").unwrapErr().offset, 1 as usize, "shared leading byte")
+    assertEqual(matches("[à-é]", "â").unwrapErr().offset, 1 as usize, "non-ASCII range start")
+    assertEqual(matches("[a-é]", "b").unwrapErr().offset, 3 as usize, "non-ASCII range end")
+    assertEqual(matches("[\\é]", "é").unwrapErr().offset, 2 as usize, "escaped non-ASCII byte")
+    assertTrue(matches("é*", "été").unwrap(), "non-ASCII literal outside a class")
+    assertTrue(!matches("?", "é").unwrap(), "question mark consumes one byte")
+}

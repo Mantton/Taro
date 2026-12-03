@@ -25,6 +25,7 @@ func sortedWalkAndGlob() {
     assertEqual(glob(root + "/a\\/1.tr").unwrap(), [join(a, "1.tr")], "escaped separator agrees with lexical matcher")
     assertTrue(glob(join(root, "missing/*.tr")).unwrap().isEmpty(), "no matching directory")
     assertTrue(glob(join(root, "missing/[")).isErr(), "early pattern validation")
+    assertTrue(glob(join(root, "missing/[é]*")).unwrapErr().isKind(.invalidInput), "invalid class in an unmatched subtree")
     assertTrue(walkDir(join(root, "absent")) { _ => .continueWalking }.isErr(), "missing root reported")
     temp.close().unwrap()
 }
