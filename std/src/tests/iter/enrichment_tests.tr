@@ -1,0 +1,45 @@
+import std::collections::List
+import std::iter::{Iterable, Iterator}
+import std::testing::{assertEqual, assertTrue}
+
+@test
+func numericIndexedAndRunningOperations() {
+    var ns: List[int32] = [2, 3, 5]
+    assertEqual(ns.sum(), 10, "sum")
+    assertEqual(ns.product(), 30, "product")
+    var empty: List[int32] = []
+    assertEqual(empty.product(), 1, "empty product")
+    assertEqual(empty.sum(), 0, "empty sum")
+    assertEqual(ns.mapIndexed { i, n => i as int32 + n }, [2, 4, 7], "indexed mapping")
+    assertEqual(ns.filterIndexed { i, _ => i != 1 }, [2, 5], "indexed filter")
+    assertEqual(ns.foldIndexed(0_i32) { i, sum, n => sum + (i as int32) * n }, 13, "indexed fold")
+    assertEqual(ns.runningFold(0_i32) { a, b => a + b }, [0, 2, 5, 10], "seed retained")
+    assertEqual(ns.runningReduce { a, b => a + b }, [2, 5, 10], "first element seeds")
+    assertEqual(ns.iter().zipWithNext(), [(2, 3), (3, 5)], "one shared cursor")
+}
+
+@test
+func groupedCountsAndMembers() {
+    var nums: List[int32] = [1, 3, 2]
+    groups := nums.groupBy { it % 2 }
+    assertEqual(groups[1], [1, 3], "encounter order within a group")
+    grouping := nums.groupingBy { it % 2 }
+    counts := grouping.eachCount()
+    _ = grouping.eachCountTo(counts)
+    assertEqual(counts.get(&1), 4, "accumulate into supplied counter")
+}
+
+func odd(_ n: int32) -> int32? { if n % 2 == 1 { .some(n) } else { .none } }
+
+@test
+func optionalTransformsShareProgressAndFuseAtSeparator() {
+    var nums: List[int32] = [1, 2, 3]
+    source := nums.iter()
+    cursor := source.mapWhile(odd)
+    assertEqual(cursor.next().unwrap(), 1, "first value")
+    assertTrue(cursor.next().isNone() && cursor.next().isNone(), "terminal separator")
+    assertEqual(source.next().unwrap(), 3, "separator consumed exactly once")
+    var odds: List[int32] = nums.iter().filterMap(odd).collect()
+    assertEqual(odds, [1, 3], "filter skips absent values")
+    assertEqual(nums.iter().findMap(odd).unwrap(), 1, "first success")
+}

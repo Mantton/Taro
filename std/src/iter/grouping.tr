@@ -1,0 +1,27 @@
+import std::collections::{Counter, Dictionary, List}
+import std::hash::Hashable
+import std::ops::Fn
+
+public struct Grouping[T, K: Hashable, S: Iterable[Element = T], F: Fn(T) -> K] {
+    internal source: S
+    internal key: F
+}
+
+extend[T, K: Hashable, S: Iterable[Element = T], F: Fn(T) -> K] Grouping[T, K, S, F] {
+    internal func groups() -> Dictionary[K, List[T]] {
+        result := Dictionary[K, List[T]]::new()
+        for item in self.source {
+            bucket := result.getOrInsertWith(self.key(item)) { List[T]::new() }
+            bucket.append(item)
+        }
+        result
+    }
+
+    public func eachCount() -> Counter[K] { self.eachCountTo(Counter[K]::new()) }
+
+    /// Adds this traversal's counts into an existing shared counter.
+    public func eachCountTo(_ destination: Counter[K]) -> Counter[K] {
+        for item in self.source { _ = destination.increment(self.key(item)) }
+        destination
+    }
+}
