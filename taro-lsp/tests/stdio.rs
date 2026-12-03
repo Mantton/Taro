@@ -1028,7 +1028,13 @@ fn package_dependencies_come_from_the_sdk_and_are_checked_once() {
 
     // A reset, which follows any file change, reads the graph again and
     // checks a path dependency again once its sources changed.
-    fs::write(&library, "public func depValue() -> bool { true }\n").unwrap();
+    let asset = dependency.join("src/data.txt");
+    fs::write(&asset, "initial").unwrap();
+    fs::write(
+        &library,
+        "public func depValue() -> bool { #embed(\"data.txt\") == \"initial\" }\n",
+    )
+    .unwrap();
     send_worker(&mut worker.input, reset(2));
     assert_resolved(worker.next(), json!("Bool"));
     assert_eq!(calls(), 2);
@@ -1051,6 +1057,35 @@ fn package_dependencies_come_from_the_sdk_and_are_checked_once() {
 
     fs::remove_file(sdk.join("error.txt")).unwrap();
     send_worker(&mut worker.input, reset(4));
+    assert_resolved(worker.next(), json!("Bool"));
+    assert_eq!(calls(), 4);
+
+    // An edit to the app must observe changes to the dependency's embedded
+    // data, even without a file event, graph reset, or dependency source edit.
+    let edit = |revision: u64| {
+        json!({
+            "Analyze": {
+                "stamp": {"generation": 1, "revision": revision},
+                "inputs": {"Delta": {open_path.to_str().unwrap():
+                    format!("func check() {{ _ = dep::depValue(); _ = {revision} }}")}},
+            }
+        })
+    };
+    fs::write(&asset, "changed").unwrap();
+    send_worker(&mut worker.input, edit(5));
+    assert_resolved(worker.next(), json!("Bool"));
+    fs::write(&asset, [0xff]).unwrap();
+    send_worker(&mut worker.input, edit(6));
+    let reply = worker.next();
+    let error = reply["Finished"]["result"]["Err"].as_str().unwrap_or("");
+    assert!(error.contains("not valid UTF-8"), "{reply}");
+    fs::remove_file(&asset).unwrap();
+    send_worker(&mut worker.input, edit(7));
+    let reply = worker.next();
+    let error = reply["Finished"]["result"]["Err"].as_str().unwrap_or("");
+    assert!(error.contains("does not exist"), "{reply}");
+    fs::write(&asset, "restored").unwrap();
+    send_worker(&mut worker.input, edit(8));
     assert_resolved(worker.next(), json!("Bool"));
     assert_eq!(calls(), 4);
 }
