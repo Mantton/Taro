@@ -1,0 +1,9 @@
+import std::testing::{assertEqual, assertTrue}
+@test
+func byteOffsetsAndRuneBoundaries() {
+    assertEqual("éxx".findByte('x' as uint8).unwrap(), 2 as usize, "byte offset")
+    assertEqual("éxx".rfindByte('x' as uint8).unwrap(), 3 as usize, "last offset")
+    assertTrue("".findByte(0).isNone(), "no match")
+    assertEqual("aaaa".countMatches("aa"), 2 as usize, "non-overlapping")
+    assertEqual("é".countMatches(""), 2 as usize, "rune boundaries")
+}
