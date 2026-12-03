@@ -1,0 +1,17 @@
+import std::collections::List
+import std::testing::assertEqual
+
+@test
+func resizeDetachAndTruncate() {
+    var values: List[int32] = [1, 2, 3]
+    alias := values
+    tail := values.splitOff(at: 1)
+    assertEqual(tail, [2, 3], "independent suffix")
+    var calls: int32 = 0
+    values.resizeWith(3) { calls += 1; calls }
+    values.resizeWith(2) { calls += 1; calls }
+    values.truncate(20)
+    assertEqual(alias, [1, 1], "shared list sees resize")
+    assertEqual(calls, 2, "factory only runs for new slots")
+    assertEqual(tail, [2, 3], "suffix unchanged")
+}
