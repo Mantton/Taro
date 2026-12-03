@@ -6,10 +6,9 @@ public final class OptionalMapIterator[T, B, I: Iterator[Element = T], F: Fn(T) 
     transform: F
     stopAtNone: bool
     ended: bool
-
 }
 
-extend[T, B, I: Iterator[Element = T], F: Fn(T) -> Optional[B]] OptionalMapIterator[T,B,I,F] {
+extend[T, B, I: Iterator[Element = T], F: Fn(T) -> Optional[B]] OptionalMapIterator[T, B, I, F] {
     init(_ inner: I, _ transform: F, _ stopAtNone: bool) {
         self.inner = inner
         self.transform = transform
@@ -18,7 +17,7 @@ extend[T, B, I: Iterator[Element = T], F: Fn(T) -> Optional[B]] OptionalMapItera
     }
 }
 
-conform[T, B, I: Iterator[Element = T], F: Fn(T) -> Optional[B]] OptionalMapIterator[T,B,I,F] to Iterator {
+conform[T, B, I: Iterator[Element = T], F: Fn(T) -> Optional[B]] OptionalMapIterator[T, B, I, F] to Iterator {
     type Element = B
     public func next() -> Optional[B] {
         if self.ended { return .none }
@@ -33,8 +32,8 @@ conform[T, B, I: Iterator[Element = T], F: Fn(T) -> Optional[B]] OptionalMapIter
     public func closeIterator() { self.ended = true; self.inner.closeIterator() }
 }
 
-conform[T, B, I: Iterator[Element = T], F: Fn(T) -> Optional[B]] OptionalMapIterator[T,B,I,F] to Iterable {
+conform[T, B, I: Iterator[Element = T], F: Fn(T) -> Optional[B]] OptionalMapIterator[T, B, I, F] to Iterable {
     type Element = B
-    type Iterator = OptionalMapIterator[T,B,I,F]
+    type Iterator = OptionalMapIterator[T, B, I, F]
     public func iter() -> Self::Iterator { self }
 }
