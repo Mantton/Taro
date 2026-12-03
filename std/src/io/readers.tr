@@ -53,7 +53,11 @@ public func teeReader[R: Reader, W: Writer](_ reader: R, _ writer: W) -> TeeRead
 conform[R: Reader, W: Writer] TeeReader[R, W] to Reader {
     public func read(_ buf: Span[uint8]) -> Result[usize, Error] {
         count := self.inner.read(buf)!
-        writeAll(self.sink, buf.slice(0, count))!
+        if count > 0 {
+            // Writers receive a writable span and may retain it across reads.
+            mirror := std::bytes::Buffer::new(buf.slice(0, count))
+            writeAll(self.sink, mirror.bytes())!
+        }
         return .ok(count)
     }
 }
