@@ -1,6 +1,6 @@
 use crate::compile::config::PackageKind;
 use serde::{Deserialize, Serialize};
-use std::{collections::BTreeMap, path::Path};
+use std::{collections::BTreeMap, io::Read, path::Path};
 
 pub const LOCKFILE_VERSION: u32 = 4;
 
@@ -116,11 +116,12 @@ pub fn load(path: &Path) -> Result<Option<LockFile>, LoadError> {
 pub fn read_text(path: &Path) -> Result<Option<String>, String> {
     let fail =
         |e: &dyn std::fmt::Display| format!("failed to read lockfile '{}': {}", path.display(), e);
-    match std::fs::metadata(path) {
-        Ok(metadata) if !metadata.is_file() => Err(fail(&"not a regular file")),
-        Ok(_) => std::fs::read_to_string(path)
-            .map(Some)
-            .map_err(|e| fail(&e)),
+    match crate::compile::source::open_regular_file(path) {
+        Ok(mut file) => {
+            let mut text = String::new();
+            file.read_to_string(&mut text).map_err(|e| fail(&e))?;
+            Ok(Some(text))
+        }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(e) => Err(fail(&e)),
     }

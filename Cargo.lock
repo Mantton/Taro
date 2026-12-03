@@ -255,6 +255,7 @@ dependencies = [
  "index_vec",
  "indexmap",
  "inkwell",
+ "libc",
  "line-index",
  "llvm-sys",
  "petgraph 0.8.3",
