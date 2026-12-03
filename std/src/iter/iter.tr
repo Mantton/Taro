@@ -25,6 +25,24 @@ public interface Iterator {
     func next() -> Optional[Self::Element]
     func closeIterator() {}
 
+
+    /// Lazily skip absent results, preserving the inner cursor's progress.
+    func filterMap[B, F: Fn(Self::Element) -> Optional[B]](_ f: F) -> OptionalMapIterator[Self::Element, B, Self, F] {
+        OptionalMapIterator[Self::Element, B, Self, F](self, f, false)
+    }
+
+    /// Consume the first separator and permanently end this cursor there.
+    func mapWhile[B, F: Fn(Self::Element) -> Optional[B]](_ f: F) -> OptionalMapIterator[Self::Element, B, Self, F] {
+        OptionalMapIterator[Self::Element, B, Self, F](self, f, true)
+    }
+
+    func findMap[B, F: Fn(Self::Element) -> Optional[B]](_ f: F) -> Optional[B] {
+        while var item = self.next() {
+            if var value = f(item) { return .some(value) }
+        }
+        return .none
+    }
+
     /// Creates an iterator that yields `(index, item)` pairs.
     func enumerate() -> EnumerateIterator[Self::Element, Self] {
         return EnumerateIterator[Self::Element, Self]( inner: self, index: 0 as usize )
@@ -307,6 +325,76 @@ public interface Iterable {
                 }
             }
         }
+    }
+
+
+    /// Sum in traversal order using the element's ordinary arithmetic.
+    func sum() -> Self::Element where Self::Element: std::ops::Numeric {
+        return self.fold(numericZero[Self::Element]()) { a, b => a + b }
+    }
+
+    /// Multiply in traversal order. An empty source yields one.
+    func product() -> Self::Element where Self::Element: std::ops::Numeric {
+        return self.fold(numericOne[Self::Element]()) { a, b => a * b }
+    }
+
+    /// Eagerly transform with zero-based indices.
+    func mapIndexed[B, F: Fn(usize, Self::Element) -> B](_ transform: F) -> List[B] {
+        var result = List[B]::new()
+        for (index, item) in enumerate(self) { result.append(transform(index, item)) }
+        result
+    }
+
+    func filterIndexed[F: Fn(usize, Self::Element) -> bool](_ keep: F) -> List[Self::Element] {
+        var result = List[Self::Element]::new()
+        for (index, item) in enumerate(self) {
+            if keep(index, item) { result.append(item) }
+        }
+        result
+    }
+
+    func foldIndexed[B, F: Fn(usize, B, Self::Element) -> B](_ initial: B, _ step: F) -> B {
+        var acc = initial
+        for (index, item) in enumerate(self) { acc = step(index, acc, item) }
+        acc
+    }
+
+    /// Include the initial value even when the source is empty.
+    func runningFold[B, F: Fn(B, Self::Element) -> B](_ initial: B, _ step: F) -> List[B] {
+        var result: List[B] = [initial]
+        var acc = initial
+        for item in self { acc = step(acc, item); result.append(acc) }
+        result
+    }
+
+    func runningReduce[F: Fn(Self::Element, Self::Element) -> Self::Element](_ step: F) -> List[Self::Element] {
+        cursor := self.iter()
+        guard var acc = cursor.next() else { return [] }
+        var result: List[Self::Element] = [acc]
+        while var item = cursor.next() { acc = step(acc, item); result.append(acc) }
+        result
+    }
+
+    /// Use a single cursor, including when the source itself shares progress.
+    func zipWithNext() -> List[(Self::Element, Self::Element)] {
+        cursor := self.iter()
+        guard var previous = cursor.next() else { return [] }
+        var result = List[(Self::Element, Self::Element)]::new()
+        while var item = cursor.next() {
+            result.append((previous, item))
+            previous = item
+        }
+        result
+    }
+
+    /// Defer traversal and retain the selector for per-key reductions.
+    func groupingBy[K: std::hash::Hashable, F: Fn(Self::Element) -> K](_ key: F) -> Grouping[Self::Element, K, Self, F] {
+        Grouping[Self::Element, K, Self, F] { source: self, key }
+    }
+
+    /// Collect values in encounter order within each key.
+    func groupBy[K: std::hash::Hashable, F: Fn(Self::Element) -> K](_ key: F) -> std::collections::Dictionary[K, List[Self::Element]] {
+        self.groupingBy(key).groups()
     }
 
     /// Returns the minimum element of an iterator.
@@ -1368,3 +1456,8 @@ conform[Element] AsyncGenerator[Element] to Closeable {
         (self.closeFn)(self.frame)
     }
 }
+
+func numericZero[T: std::ops::Numeric]() -> T { T::zero() }
+
+func numericOne[T: std::ops::Numeric]() -> T { T::one() }
+
