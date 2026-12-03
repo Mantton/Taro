@@ -18,6 +18,31 @@ func storeSorted[Element](_ list: List[Element], _ index: usize, _ value: Elemen
 }
 
 extend[Element] List[Element] {
+
+    /// Drop the suffix, releasing its storage unless an outstanding view retains it.
+    public func truncate(_ count: usize) {
+        if count < self.len() { self.shrinkCompacted(count) }
+    }
+
+    /// Detach the suffix into an independent list. Index may equal len().
+    public func splitOff(at index: usize) -> Self {
+        suffix := self.copyRange(index, self.len())
+        self.truncate(index)
+        suffix
+    }
+
+    /// Grow using one factory call per element, or discard the excess suffix.
+    public func resizeWith[F: Fn() -> Element](_ count: usize, _ factory: F) {
+        self.truncate(count)
+        self.reserve(count)
+        while self.len() < count {
+            version := self.storage.version
+            value := factory()
+            if self.storage.version != version { panic("list changed structurally during resizeWith") }
+            self.append(value)
+        }
+    }
+
     /// Construct count ordinary copies of value. Nested handles remain shared.
     public static func repeating(_ value: Element, count: usize) -> Self {
         var result = Self::new(withCapacity: count)
