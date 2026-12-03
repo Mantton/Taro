@@ -2,8 +2,10 @@
 //! installed sources only, and each is checked once and frozen, like std.
 
 use std::{
+    cell::Cell,
     collections::BTreeMap,
-    fs, io,
+    ffi::OsStr,
+    io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
     rc::Rc,
@@ -20,7 +22,9 @@ use compiler::{
         source::{DiskSources, EntryKind, SourceProvider},
         target_facts::TargetFacts,
     },
-    constants::{LANGUAGE_HOME, LOCK_FILE, MANIFEST_FILE, SOURCE_DIRECTORY, STD_PREFIX},
+    constants::{
+        FILE_EXTENSION, LANGUAGE_HOME, LOCK_FILE, MANIFEST_FILE, SOURCE_DIRECTORY, STD_PREFIX,
+    },
     diagnostics::DiagCtx,
     package::{lockfile, utils::get_package_name},
 };
@@ -95,6 +99,7 @@ pub struct Frozen {
     key: blake3::Hash,
     config: Config,
     snapshot: FrozenDependency,
+    needs_rebuild: Cell<bool>,
 }
 
 impl Frozen {
@@ -103,6 +108,7 @@ impl Frozen {
         self.snapshot
             .hydrate(Gcx::new(context, config))
             .map_err(|error| {
+                self.needs_rebuild.set(true);
                 io::Error::new(
                     error.kind(),
                     format!(
@@ -152,6 +158,16 @@ impl DependencyCache {
     /// snapshot whose embedded inputs changed outside its sources.
     pub fn forget_checked(&mut self) {
         self.frozen.clear();
+    }
+
+    /// Hydration validates the assets actually embedded by each package.
+    /// Rebuild the first rejected snapshot and everything compiled against it.
+    pub fn discard_unloadable(&mut self) -> bool {
+        if let Some(first) = self.frozen.iter().position(|dep| dep.needs_rebuild.get()) {
+            self.frozen.truncate(first);
+            return true;
+        }
+        false
     }
 
     /// The project's graph, as `taro` resolves it from the files on disk. It
@@ -222,6 +238,7 @@ impl DependencyCache {
                 key: current,
                 config,
                 snapshot,
+                needs_rebuild: Cell::new(false),
             });
         }
         self.frozen.truncate(graph.dependencies.len());
@@ -299,12 +316,16 @@ fn freeze(
         )
 }
 
-/// What a path dependency's check reads: its manifest, and the sources the
-/// compiler finds, which skips entries that are neither files nor
-/// directories, such as symlinks.
+/// Fingerprint the manifest, module directories, and `.tr` source files.
+/// The frozen snapshot checks its embedded assets separately on load.
 fn path_digest(root: &Path) -> io::Result<String> {
     fn walk(root: &Path, directory: &Path, hasher: &mut blake3::Hasher) -> io::Result<()> {
         for entry in DiskSources.read_directory(directory)? {
+            if matches!(entry.kind, EntryKind::File)
+                && entry.path.extension() != Some(OsStr::new(FILE_EXTENSION))
+            {
+                continue;
+            }
             let name = entry.path.strip_prefix(root).unwrap_or(&entry.path);
             let name = name.as_os_str().as_encoded_bytes();
             hasher.update(&(name.len() as u64).to_le_bytes());
@@ -315,10 +336,8 @@ fn path_digest(root: &Path) -> io::Result<String> {
                     walk(root, &entry.path, hasher)?;
                 }
                 EntryKind::File => {
-                    let bytes = fs::read(&entry.path)?;
                     hasher.update(b"file");
-                    hasher.update(&(bytes.len() as u64).to_le_bytes());
-                    hasher.update(&bytes);
+                    hasher.update(DiskSources.digest_file(&entry.path)?.as_bytes());
                 }
             }
         }
@@ -399,6 +418,20 @@ mod tests {
         // The compiler skips symlinks, so the digest does too.
         std::os::unix::fs::symlink("/nonexistent", root.join("src/link.tr")).unwrap();
         assert_eq!(super::path_digest(&root).unwrap(), before);
+        // Non-source files contribute neither their names nor their contents.
+        let notes = root.join("src/notes.txt");
+        std::fs::write(&notes, "notes").unwrap();
+        std::fs::set_permissions(&notes, std::os::unix::fs::PermissionsExt::from_mode(0o000))
+            .unwrap();
+        assert_eq!(super::path_digest(&root).unwrap(), before);
+        // Directories are modules regardless of their extension.
+        let module = root.join("src/nested.txt");
+        std::fs::create_dir(&module).unwrap();
+        let with_module = super::path_digest(&root).unwrap();
+        assert_ne!(with_module, before);
+        std::fs::write(module.join("child.tr"), "func child() {}\n").unwrap();
+        assert_ne!(super::path_digest(&root).unwrap(), with_module);
+        std::fs::remove_dir_all(module).unwrap();
         std::fs::write(root.join("src/lib.tr"), "func g() {}\n").unwrap();
         assert_ne!(super::path_digest(&root).unwrap(), before);
 
