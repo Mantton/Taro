@@ -50,7 +50,8 @@ func missingComponent(_ error: Error) -> bool {
     error.isKind(.notFound) || error.isKind(.notADirectory)
 }
 
-/// Expand a POSIX path pattern. Validate all components before reading any
+/// Expand a POSIX path pattern using the byte rules of std::path::matches.
+/// Wildcards also match leading dots. Validate all components before reading any
 /// directory. Literal prefixes use metadata lookups, so traversing them does
 /// not require directory-listing permissions. A final slash requires a directory.
 @cfg(family("unix"))

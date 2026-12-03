@@ -37,6 +37,12 @@ func literalByte(_ pattern: string, _ index: &usize) -> Result[uint8, PatternErr
     return .ok(value)
 }
 
+func classByte(_ pattern: string, _ index: &usize) -> Result[uint8, PatternError] {
+    value := literalByte(pattern, index)!
+    if value >= 128 { return .err(PatternError { offset: *index - 1 }) }
+    return .ok(value)
+}
+
 func parseClass(_ pattern: string, _ index: &usize) -> Result[Token, PatternError] {
     start := *index - 1
     var negated = false
@@ -47,11 +53,11 @@ func parseClass(_ pattern: string, _ index: &usize) -> Result[Token, PatternErro
     }
     ranges := List[ByteRange]::new()
     while *index < pattern.byteLen() && pattern.byteAt(*index) != 93 {
-        first := literalByte(pattern, index)!
+        first := classByte(pattern, index)!
         var last = first
         if *index + 1 < pattern.byteLen() && pattern.byteAt(*index) == 45 && pattern.byteAt(*index + 1) != 93 {
             *index += 1
-            last = literalByte(pattern, index)!
+            last = classByte(pattern, index)!
             if last < first { return .err(PatternError { offset: *index - 1 }) }
         }
         ranges.append(ByteRange { first, last })
@@ -133,8 +139,11 @@ extend Pattern {
     }
 }
 
-/// Match the entire byte string. *, ?, and bracket ranges never consume '/'.
-/// Backslash quotes one byte. [!...] and [^...] complement a byte class.
+/// Match the entire filename byte string. ? consumes one byte, so "??"
+/// matches "é". *, ?, and bracket classes never consume '/'. A leading dot
+/// is ordinary data. Bracket members and range endpoints must be ASCII,
+/// including escaped ones. [!...] and [^...] complement the class.
+/// Outside brackets, literals match arbitrary bytes and backslash quotes one byte.
 public func matches(_ pattern: string, _ name: string) -> Result[bool, PatternError] {
     compiled := compilePattern(pattern)!
     return .ok(compiled.acceptsName(name))
