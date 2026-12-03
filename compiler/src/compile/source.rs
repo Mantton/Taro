@@ -265,14 +265,40 @@ impl SourceProvider for DiskSources {
     }
 }
 
-fn open_regular_file(path: &Path) -> io::Result<fs::File> {
-    if !fs::metadata(path)?.is_file() {
-        return Err(io::Error::new(
+/// Open without waiting for a FIFO writer and validate the descriptor that
+/// will actually be read, even if the directory entry changes during open.
+pub(crate) fn open_regular_file(path: &Path) -> io::Result<fs::File> {
+    open_regular_file_with(path, |options, path| options.open(path))
+}
+
+fn open_regular_file_with(
+    path: &Path,
+    open: impl FnOnce(&fs::OpenOptions, &Path) -> io::Result<fs::File>,
+) -> io::Result<fs::File> {
+    // Avoid opening known special files: even opening a device can have side
+    // effects. This preliminary check cannot establish what open will return.
+    require_regular(fs::metadata(path)?)?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK | libc::O_NOCTTY);
+    }
+    let file = open(&options, path)?;
+    require_regular(file.metadata()?)?;
+    Ok(file)
+}
+
+fn require_regular(metadata: fs::Metadata) -> io::Result<()> {
+    if metadata.is_file() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "expected a regular file",
-        ));
+        ))
     }
-    fs::File::open(path)
 }
 
 /// A file that overrides the disk view for a workspace revision.
@@ -555,6 +581,61 @@ mod tests {
         test_support::{TempDir, with_workspace_compiler},
     };
     use std::{fs, io, rc::Rc};
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_a_fifo_swapped_in_during_open() {
+        use std::os::unix::fs::OpenOptionsExt;
+
+        let root = TempDir::new("file-replacement");
+        let path = root.join("input.tr");
+        let fifo = root.join("pipe");
+        fs::write(&path, "original").unwrap();
+        assert!(
+            std::process::Command::new("mkfifo")
+                .arg(&fifo)
+                .status()
+                .unwrap()
+                .success()
+        );
+
+        // Supply a writer so even the old blocking open finishes and we can
+        // assert on its result. The companion test checks the nonblocking flag.
+        let _reader = fs::OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let _writer = fs::OpenOptions::new()
+            .write(true)
+            .custom_flags(libc::O_NONBLOCK)
+            .open(&fifo)
+            .unwrap();
+        let result = super::open_regular_file_with(&path, |options, path| {
+            fs::rename(&fifo, path)?;
+            let opened = options.open(path)?;
+            // Checking the name either before or after open would see a file.
+            fs::remove_file(path)?;
+            fs::write(path, "replacement")?;
+            Ok(opened)
+        });
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::InvalidInput);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn opens_with_nonblock_before_inspecting_the_file_type() {
+        use std::os::fd::AsRawFd;
+
+        let root = TempDir::new("nonblocking-open");
+        let path = root.join("input.tr");
+        fs::write(&path, "source").unwrap();
+        let file = super::open_regular_file(&path).unwrap();
+        // SAFETY: F_GETFL takes no argument and file owns this live descriptor.
+        let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+        assert_ne!(flags, -1, "{}", io::Error::last_os_error());
+        assert_ne!(flags & libc::O_NONBLOCK, 0);
+    }
 
     #[test]
     fn converts_scalars_bytes_and_utf16_through_crlf_and_eof() {

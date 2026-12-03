@@ -87,6 +87,7 @@ dependencies = [
  "ena",
  "index_vec",
  "indexmap",
+ "libc",
  "line-index",
  "petgraph",
  "rustc-hash",
