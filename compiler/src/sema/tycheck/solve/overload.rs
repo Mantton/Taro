@@ -137,6 +137,12 @@ impl<'ctx> ConstraintSolver<'ctx> {
             for branch in group {
                 let probe_goal = branch.goal.clone();
                 let node = binding_node(&probe_goal);
+                #[cfg(test)]
+                self.gcx()
+                    .dcx()
+                    .analysis_work
+                    .overload_probes
+                    .update(|count| count + 1);
                 let probe_result = self.icx.probe(|_| {
                     let mut fork = self.fork_for_probe(node);
                     fork.obligations.push_front(Obligation {

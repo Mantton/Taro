@@ -59,6 +59,7 @@ pub(crate) struct AnalysisWork {
     pub summarized_source_bytes: Cell<usize>,
     pub collected_callable_headers: Cell<usize>,
     pub checked_function_bodies: Cell<usize>,
+    pub overload_probes: Cell<usize>,
     pub indexed_declarations: Cell<usize>,
     pub copied_occurrences: Cell<usize>,
 }

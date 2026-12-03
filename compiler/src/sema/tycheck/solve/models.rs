@@ -262,9 +262,10 @@ pub struct ApplyGoalData<'ctx> {
     pub arguments: Vec<ApplyArgument<'ctx>>,
     /// If true, skip label validation (used for operator calls)
     pub skip_labels: bool,
-    /// Operator overload probes compare receiver and arguments. The selected
-    /// conformance's output is checked afterwards against result context.
-    pub input_only_selection: bool,
+    /// Operators and native subscripts select from their inputs. Keep the
+    /// source receiver here because the first Apply argument is a fresh
+    /// variable awaiting the selected candidate's receiver adjustments.
+    pub input_only_receiver: Option<Ty<'ctx>>,
 }
 
 #[derive(Debug, Clone)]

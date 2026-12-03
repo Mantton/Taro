@@ -206,3 +206,64 @@ func main() {
     );
     assert!(errors.is_empty(), "{errors:#?}");
 }
+
+#[test]
+fn independent_subscripts_take_linear_probe_work() {
+    fn probes(reads: usize) -> usize {
+        let locals: String = (0..reads)
+            .map(|i| format!("row{i} := grid[key]\n"))
+            .collect();
+        let source = format!(
+            r#"
+struct Grid {{ value: int32 }}
+extend &Grid {{
+    subscript(key: int32) -> int32 {{ address {{ &self.value }} }}
+    subscript(key: bool) -> bool {{ get {{ key }} }}
+}}
+func read(_ grid: &Grid, _ key: int32) -> int32 {{
+    if true {{
+        {locals}
+        return row0
+    }}
+    return 0
+}}
+func main() {{}}
+"#
+        );
+        crate::test_support::analyze_script(&source, |_, gcx| {
+            gcx.dcx().analysis_work.overload_probes.get()
+        })
+    }
+
+    let few = probes(2);
+    let many = probes(4);
+    assert!(
+        few > 0 && many <= 2 * few,
+        "two reads: {few} probes, four reads: {many}"
+    );
+}
+
+#[test]
+fn concrete_and_produced_keys_select_their_own_subscript() {
+    let errors = crate::test_support::analyze_script_diagnostics(
+        r#"
+struct Grid { number: int32 }
+extend Grid {
+    subscript(key: int32) -> int32 { get { self.number } }
+    subscript(key: bool) -> bool { get { key } }
+}
+extend &Grid {
+    subscript(key: (int32, int32)) -> (int32, int32) { get { key } }
+}
+func identity[T](_ value: T) -> T { value }
+func read(_ grid: Grid, _ key: int32) -> int32 {
+    var flag: bool = grid[identity(grid[true])]
+    var pair: (int32, int32) = grid[(key, key)]
+    if flag { return grid[pair.0] }
+    return grid[key]
+}
+func main() {}
+"#,
+    );
+    assert!(errors.is_empty(), "{errors:#?}");
+}

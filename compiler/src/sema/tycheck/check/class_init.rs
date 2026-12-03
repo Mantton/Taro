@@ -130,7 +130,7 @@ impl<'ctx> Checker<'ctx> {
                 result_ty: result,
                 arguments,
                 skip_labels: false,
-                input_only_selection: false,
+                input_only_receiver: None,
             }),
             expression.span,
         );
