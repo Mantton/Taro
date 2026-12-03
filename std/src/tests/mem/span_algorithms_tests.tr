@@ -20,3 +20,31 @@ func exactChunksAliasAndRankPartition() {
     var (_, selected, _) = span.selectNthUnstableByKey(0) { n => -n }
     assertEqual(*selected, 8, "key order")
 }
+
+@test
+func exactChunksAndRankKeepOriginalAllocation() {
+    var source: List[int32] = [1, 2, 3]
+    old := source.asSpan()
+    chunks := old.chunksExact(2)
+    var (_, pivot, _) = old.selectNthUnstable(1)
+    *pivot = 7
+    assertEqual(source[1], 7, "pivot permits in-place writes")
+    source.reserve(source.capacity() + 1)
+    chunks.next().unwrap()[1] = 9
+    assertEqual(*pivot, 9, "old views still alias one another")
+    assertEqual(source[1], 7, "reallocated list owns its new backing buffer")
+}
+
+@test
+@expectPanic("chunk width must be positive")
+func zeroWidthChunksPanic() {
+    var empty: List[int32] = []
+    _ = empty.asSpan().rchunksExact(0)
+}
+
+@test
+@expectPanic("rank out of bounds")
+func selectAtEndPanics() {
+    var data: List[int32] = [1]
+    _ = data.asSpan().selectNthUnstable(1)
+}

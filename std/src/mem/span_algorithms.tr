@@ -49,7 +49,8 @@ extend[T] Span[T] {
     public func rchunksExact(_ width: usize) -> ExactChunks[T] { ExactChunks[T](self, width, true) }
 
     /// Three-way quickselect. Values equivalent under before form one band,
-    /// so duplicate pivots do not cause repeated scans. All outputs alias self.
+    /// so duplicate pivots do not cause repeated scans. The pivot is writable.
+    /// All three outputs keep referencing this buffer after source-list growth.
     public func selectNthUnstableBy[F: Fn(T, T) -> bool](_ rank: usize, _ before: F) -> (Span[T], &T, Span[T]) {
         if rank >= self.len() { panic("rank out of bounds") }
         var lo: usize = 0
