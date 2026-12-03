@@ -1,0 +1,25 @@
+import std::flag::FlagSet
+import std::testing::{assertEqual, assertTrue}
+
+@test
+func flagHandlesAndParsingBoundaries() {
+    flags := FlagSet::new("iris")
+    data := flags.stringFlag("data", "", "Input file")
+    fold := flags.int64Flag("fold", 4, "Fold number")
+    quick := flags.boolFlag("quick", false, "Quick run")
+    rest := flags.parse(["-data", "a=b", "--quick", "--fold=-3", "trial", "--quick=false"]).unwrap()
+    assertEqual(rest, ["trial", "--quick=false"], "positional ends flag scanning")
+    assertEqual(data.value(), "a=b", "separate string value")
+    assertEqual(fold.value(), -3 as int64, "signed value")
+    assertTrue(quick.value(), "bare boolean")
+    match flags.parse(["--fold=9", "-h"]) {
+        case .err(.helpRequested) => {}
+        case _ => std::testing::fail("help must be distinguishable")
+    }
+    assertEqual(fold.value(), -3 as int64, "help leaves values intact")
+    assertTrue(flags.parse(["--fold"]).isErr(), "missing value")
+    assertTrue(flags.parse(["--unknown"]).isErr(), "unknown flag")
+    assertTrue(flags.parse(["--fold=9223372036854775808"]).isErr(), "out of range")
+    assertEqual(flags.parse(["--quick=false", "--", "-z"]).unwrap(), ["-z"], "terminator")
+    assertTrue(!quick.value() && flags.usage().contains("Input file"), "explicit false and help")
+}

@@ -1,0 +1,150 @@
+import std::collections::{Dictionary, List}
+import std::convert::Parse
+import std::panic::panic
+import std::result::Result
+import std::string::Builder
+
+public enum ParseError {
+    case helpRequested
+    case unknownFlag(string)
+    case missingValue(string)
+    case invalidValue(string, string)
+}
+
+/// A registered option. Handles and their FlagSet share the parsed value.
+public final class Flag[T] { current: T }
+extend[T] Flag[T] {
+    init(_ initial: T) { self.current = initial }
+    public func value() -> T { self.current }
+}
+
+enum Binding {
+    case text(Flag[string])
+    case integer(Flag[int64])
+    case boolean(Flag[bool])
+}
+
+enum Assignment {
+    case text(Flag[string], string)
+    case integer(Flag[int64], int64)
+    case boolean(Flag[bool], bool)
+}
+extend Assignment {
+    func applyValue() {
+        match self {
+            case .text(flag, value) => flag.current = value
+            case .integer(flag, value) => flag.current = value
+            case .boolean(flag, value) => flag.current = value
+        }
+    }
+}
+
+extend Binding {
+    func isBoolean() -> bool {
+        match self {
+            case .boolean(_) => return true
+            case _ => return false
+        }
+    }
+
+    func assignment(_ name: string, _ value: string) -> Result[Assignment, ParseError] {
+        match self {
+            case .text(flag) => return .ok(.text(flag, value))
+            case .integer(flag) => {
+                match int64::parse(value) {
+                    case .ok(number) => return .ok(.integer(flag, number))
+                    case .err(_) => return .err(.invalidValue(name, value))
+                }
+            }
+            case .boolean(flag) => {
+                if value == "true" { return .ok(.boolean(flag, true)) }
+                if value == "false" { return .ok(.boolean(flag, false)) }
+                return .err(.invalidValue(name, value))
+            }
+        }
+    }
+}
+
+/// A reusable Go-style flag parser. Register each name once, without dashes
+/// at the beginning or '=' anywhere. The names h and help are reserved.
+public final class FlagSet {
+    name: string
+    bindings: Dictionary[string, Binding]
+    descriptions: List[string]
+}
+
+extend FlagSet {
+    init(_ name: string) {
+        self.name = name
+        self.bindings = Dictionary[string, Binding]::new()
+        self.descriptions = List[string]::new()
+    }
+    public static func new(_ name: string) -> Self { FlagSet(name) }
+
+    func register(_ name: string, _ binding: Binding, _ description: string) {
+        if name.isEmpty() || name.startsWith("-") || name.contains("=") || name == "help" || name == "h" {
+            panic("invalid or reserved flag name")
+        }
+        if self.bindings.get(&name).isSome() { panic("duplicate flag name") }
+        self.bindings.set(key: name, value: binding)
+        self.descriptions.append("  --" + name + "  " + description)
+    }
+    public func stringFlag(_ name: string, _ initial: string, _ usage: string) -> Flag[string] {
+        flag := Flag[string](initial)
+        self.register(name, .text(flag), usage)
+        return flag
+    }
+    public func int64Flag(_ name: string, _ initial: int64, _ usage: string) -> Flag[int64] {
+        flag := Flag[int64](initial)
+        self.register(name, .integer(flag), usage)
+        return flag
+    }
+    public func boolFlag(_ name: string, _ initial: bool, _ usage: string) -> Flag[bool] {
+        flag := Flag[bool](initial)
+        self.register(name, .boolean(flag), usage)
+        return flag
+    }
+
+    /// Stops at -- or the first positional. Successful parses update supplied
+    /// flags in order. Help and errors leave every previously stored value intact.
+    public func parse(_ args: List[string]) -> Result[List[string], ParseError] {
+        updates := List[Assignment]::new()
+        var i: usize = 0
+        while i < args.len() {
+            arg := args[i]
+            if arg == "--" { i += 1; break }
+            if arg == "-" || !arg.startsWith("-") { break }
+            if arg == "-h" || arg == "-help" || arg == "--help" { return .err(.helpRequested) }
+            var prefix: usize = if arg.startsWith("--") { 2 } else { 1 }
+            option := arg.sliceBytes(prefix, arg.byteLen() - prefix)
+            var name = option
+            var value = "true"
+            assigned := option.splitOnce("=")
+            if var pair = assigned { var (key, raw) = pair; name = key; value = raw }
+            binding := match self.bindings.get(&name) {
+                case .some(found) => found
+                case .none => return .err(.unknownFlag(name))
+            }
+            i += 1
+            if assigned.isNone() && !binding.isBoolean() {
+                if i == args.len() { return .err(.missingValue(name)) }
+                value = args[i]
+                i += 1
+            }
+            updates.append(binding.assignment(name, value)!)
+        }
+        for update in updates { update.applyValue() }
+        rest := List[string]::new()
+        while i < args.len() { rest.append(args[i]); i += 1 }
+        return .ok(rest)
+    }
+
+    /// Render usage in registration order without printing or exiting.
+    public func usage() -> string {
+        out := Builder::new()
+        out.writeString("Usage: " + self.name + "\n")
+        for line in self.descriptions { out.writeString(line); out.writeByte(10) }
+        out.writeString("  -h, --help  Show help\n")
+        return out.toString()
+    }
+}
