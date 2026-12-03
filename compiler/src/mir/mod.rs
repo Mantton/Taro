@@ -1145,6 +1145,7 @@ impl Category {
             thir::ExprKind::Reference { .. }
             | thir::ExprKind::If { .. }
             | thir::ExprKind::Match { .. }
+            | thir::ExprKind::Logical { .. }
             | thir::ExprKind::Return { .. }
             | thir::ExprKind::Loop { .. }
             | thir::ExprKind::Break { .. }
@@ -1165,7 +1166,6 @@ impl Category {
             | thir::ExprKind::AssignOp { .. }
             | thir::ExprKind::Binary { .. }
             | thir::ExprKind::ClassIdentity { .. }
-            | thir::ExprKind::Logical { .. }
             | thir::ExprKind::Unary { .. }
             | thir::ExprKind::Cast { .. }
             | thir::ExprKind::ClassUpcast { .. }
