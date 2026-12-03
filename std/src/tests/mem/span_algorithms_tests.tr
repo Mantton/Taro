@@ -1,0 +1,22 @@
+import std::collections::List
+import std::iter::Iterator
+import std::testing::{assertEqual, assertTrue}
+@test
+func exactChunksAliasAndRankPartition() {
+    var data: List[int32] = [4, 1, 3, 2, 2]
+    span := data.asSpan()
+    forward := span.chunksExact(2)
+    assertEqual(forward.remainder()[0], 2, "suffix")
+    reverse := span.rchunksExact(2)
+    assertEqual(reverse.remainder()[0], 4, "prefix")
+    reverse.next().unwrap()[0] = 8
+    assertEqual(data[3], 8, "chunk aliases source")
+    var (left, pivot, right) = span.selectNthUnstable(2)
+    assertEqual(*pivot, 3, "median")
+    for v in left { assertTrue(v <= *pivot, "left partition") }
+    for v in right { assertTrue(v >= *pivot, "right partition") }
+    var (_, largest, _) = span.selectNthUnstableBy(0) { a, b => a > b }
+    assertEqual(*largest, 8, "descending order")
+    var (_, selected, _) = span.selectNthUnstableByKey(0) { n => -n }
+    assertEqual(*selected, 8, "key order")
+}

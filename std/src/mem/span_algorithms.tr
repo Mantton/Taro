@@ -1,0 +1,90 @@
+import std::cmp::Ord
+import std::iter::{Iterable, Iterator}
+import std::ops::Fn
+import std::optional::Optional
+import std::panic::panic
+
+/// A shared cursor over equally sized views of the original buffer.
+public final class ExactChunks[T] {
+    remaining: Span[T]
+    tail: Span[T]
+    width: usize
+    reverse: bool
+}
+
+extend[T] ExactChunks[T] {
+    init(_ source: Span[T], _ width: usize, _ reverse: bool) {
+        if width == 0 { panic("chunk width must be positive") }
+        extra := source.len() % width
+        used := source.len() - extra
+        self.tail = source.slice(if reverse { 0 } else { used }, extra)
+        self.remaining = source.slice(if reverse { extra } else { 0 }, used)
+        self.width = width
+        self.reverse = reverse
+    }
+
+    /// The incomplete suffix (forward) or prefix (reverse), even before traversal.
+    public func remainder() -> Span[T] { self.tail }
+}
+
+conform[T] ExactChunks[T] to Iterator {
+    type Element = Span[T]
+    public func next() -> Optional[Span[T]] {
+        if self.remaining.isEmpty() { return .none }
+        rest := self.remaining.len() - self.width
+        chunk := self.remaining.slice(if self.reverse { rest } else { 0 }, self.width)
+        self.remaining = self.remaining.slice(if self.reverse { 0 } else { self.width }, rest)
+        return .some(chunk)
+    }
+}
+
+conform[T] ExactChunks[T] to Iterable {
+    type Element = Span[T]
+    type Iterator = ExactChunks[T]
+    public func iter() -> Self::Iterator { self }
+}
+
+extend[T] Span[T] {
+    public func chunksExact(_ width: usize) -> ExactChunks[T] { ExactChunks[T](self, width, false) }
+    public func rchunksExact(_ width: usize) -> ExactChunks[T] { ExactChunks[T](self, width, true) }
+
+    /// Three-way quickselect. Values equivalent under before form one band,
+    /// so duplicate pivots do not cause repeated scans. All outputs alias self.
+    public func selectNthUnstableBy[F: Fn(T, T) -> bool](_ rank: usize, _ before: F) -> (Span[T], &T, Span[T]) {
+        if rank >= self.len() { panic("rank out of bounds") }
+        var lo: usize = 0
+        var hi = self.len()
+        while hi - lo > 1 {
+            pivot := *self.at(lo + (hi - lo) / 2)
+            var lower = lo
+            var current = lo
+            var upper = hi
+            while current < upper {
+                item := *self.at(current)
+                if before(item, pivot) {
+                    swap(self.at(lower), self.at(current))
+                    lower += 1
+                    current += 1
+                } else if before(pivot, item) {
+                    upper -= 1
+                    swap(self.at(current), self.at(upper))
+                } else { current += 1 }
+            }
+            if lower == upper { panic("inconsistent rank comparator") }
+            if rank < lower { hi = lower }
+            else if rank >= upper { lo = upper }
+            else { break }
+        }
+        return (self.slice(0, rank), self.at(rank), self.slice(rank + 1, self.len() - rank - 1))
+    }
+
+    public func selectNthUnstableByKey[K: Ord, F: Fn(T) -> K](_ rank: usize, _ key: F) -> (Span[T], &T, Span[T]) {
+        self.selectNthUnstableBy(rank) { a, b => key(a).cmp(key(b)).isLess() }
+    }
+}
+
+extend[T: Ord] Span[T] {
+    public func selectNthUnstable(_ rank: usize) -> (Span[T], &T, Span[T]) {
+        self.selectNthUnstableBy(rank) { a, b => a.cmp(b).isLess() }
+    }
+}
