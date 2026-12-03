@@ -409,6 +409,36 @@ extend string {
         return findFrom(self, needle, 0).isSome()
     }
 
+    /// Return the first offset containing this byte.
+    public func findByte(_ byte: uint8) -> usize? {
+        for i in (0 as usize)..self.byteLen() {
+            if self.byteAt(i) == byte { return .some(i) }
+        }
+        return .none
+    }
+
+    /// Return the last offset containing this byte.
+    public func rfindByte(_ byte: uint8) -> usize? {
+        var end = self.byteLen()
+        while end > 0 {
+            end -= 1
+            if self.byteAt(end) == byte { return .some(end) }
+        }
+        return .none
+    }
+
+    /// Count non-overlapping matches. An empty needle matches every rune boundary.
+    public func countMatches(_ needle: string) -> usize {
+        if needle.isEmpty() { return self.runeCount() + 1 }
+        var count: usize = 0
+        var start: usize = 0
+        while var i = findFrom(self, needle, start) {
+            count += 1
+            start = i + needle.byteLen()
+        }
+        count
+    }
+
     /// Returns the byte index of the first occurrence of `needle`.
     /// An empty needle is found at byte index zero.
     public func find(_ needle: string) -> usize? {
