@@ -1,0 +1,57 @@
+import std::collections::List
+import std::io::{BufWriter, Error, Writer as Output}
+import std::optional::Optional
+import std::result::Result
+import std::string::Builder
+
+/// Buffered comma-separated output with LF terminators. Quote special fields
+/// and a lone empty field so it survives readers that skip blank lines.
+/// An I/O failure is sticky because the sink may already hold a partial row.
+public final class Writer[W: Output] {
+    output: BufWriter[W]
+    failure: Optional[Error]
+}
+extend[W: Output] Writer[W] {
+    init(_ sink: W) { self.output = BufWriter[W]::new(sink); self.failure = .none }
+    public static func new(_ sink: W) -> Self { Writer[W](sink) }
+
+    func remember(_ result: Result[(), Error]) -> Result[(), Error] {
+        match result {
+            case .ok(_) => return .ok(())
+            case .err(error) => { self.failure = .some(error); return .err(error) }
+        }
+    }
+
+    /// CSV cannot represent a zero-field record. Use [""] for one empty cell.
+    public func write(_ record: Record) -> Result[(), Error] {
+        if var error = self.failure { return .err(error) }
+        if record.isEmpty() { return .err(Error::new(.invalidInput).withOperation("write CSV record")) }
+        out := Builder::new()
+        for i in (0 as usize)..record.len() {
+            if i > 0 { out.writeByte(44) }
+            field := record[i]
+            quote := (record.len() == 1 && field.isEmpty()) || field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r")
+            if quote {
+                out.writeByte(34)
+                for b in field.bytes() {
+                    if b == 34 { out.writeByte(34) }
+                    out.writeByte(b)
+                }
+                out.writeByte(34)
+            } else { out.writeString(field) }
+        }
+        out.writeByte(10)
+        return self.remember(std::io::writeString(&self.output, out.toString()))
+    }
+
+    public func writeAll(_ records: List[Record]) -> Result[(), Error] {
+        if var error = self.failure { return .err(error) }
+        for record in records { self.write(record)! }
+        return .ok(())
+    }
+
+    public func flush() -> Result[(), Error] {
+        if var error = self.failure { return .err(error) }
+        return self.remember(self.output.flush())
+    }
+}

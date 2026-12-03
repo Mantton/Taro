@@ -1,0 +1,146 @@
+import std::collections::List
+import std::io::{BufReader, Error}
+import std::optional::Optional
+import std::result::Result
+import std::string::Builder
+
+public type Record = List[string]
+
+/// Record numbers are one-based. Syntax errors identify their physical line
+/// and byte column as well, including in fields spanning multiple lines.
+public enum CsvError {
+    case io(Error)
+    case malformed(usize, usize, usize)
+    case fieldCount(usize, usize, usize)
+}
+
+enum FieldState {
+    case start
+    case unquoted
+    case quoted
+    case afterQuote
+}
+
+struct Row {
+    cells: Record
+    field: Builder
+    state: FieldState
+}
+extend &Row {
+    func endField() {
+        self.cells.append(self.field.toString())
+        self.field.clear()
+        self.state = .start
+    }
+
+    func consume(_ byte: uint8) -> bool {
+        match self.state {
+            case .start => {
+                if byte == 34 { self.state = .quoted }
+                else if byte == 44 { self.endField() }
+                else { self.field.writeByte(byte); self.state = .unquoted }
+            }
+            case .unquoted => {
+                if byte == 34 { return false }
+                if byte == 44 { self.endField() } else { self.field.writeByte(byte) }
+            }
+            case .quoted => {
+                if byte == 34 { self.state = .afterQuote } else { self.field.writeByte(byte) }
+            }
+            case .afterQuote => {
+                if byte == 34 { self.field.writeByte(byte); self.state = .quoted }
+                else if byte == 44 { self.endField() }
+                else { return false }
+            }
+        }
+        return true
+    }
+
+    func insideQuote() -> bool {
+        match self.state {
+            case .quoted => return true
+            case _ => return false
+        }
+    }
+}
+
+/// Comma-separated records. Skip blank physical lines between records and
+/// normalize CRLF to LF, including inside quoted fields. EOF or a read error
+/// ends traversal. The first record establishes the expected field count.
+public final class Reader[R: std::io::Reader] {
+    input: BufReader[R]
+    expected: Optional[usize]
+    variableWidth: bool
+    line: usize
+    number: usize
+    ended: bool
+}
+extend[R: std::io::Reader] Reader[R] {
+    init(_ source: R, _ variableWidth: bool) {
+        self.input = BufReader[R]::new(source)
+        self.variableWidth = variableWidth
+        self.expected = .none
+        self.line = 0
+        self.number = 0
+        self.ended = false
+    }
+    public static func new(_ source: R, variableWidth: bool = false) -> Self {
+        Reader[R](source, variableWidth)
+    }
+
+    public func read() -> Result[Optional[Record], CsvError] {
+        if self.ended { return .ok(.none) }
+        var row = Row { cells: Record::new(), field: Builder::new(), state: .start }
+        loop {
+            bytes := match self.input.readUntil(10) {
+                case .ok(chunk) => chunk
+                case .err(error) => { self.ended = true; return .err(.io(error)) }
+            }
+            var end = bytes.len()
+            if end == 0 {
+                self.ended = true
+                if row.insideQuote() { return .err(.malformed(self.number + 1, self.line + 1, 1)) }
+                return .ok(.none)
+            }
+            self.line += 1
+            terminated := bytes[end - 1] == 10
+            if terminated {
+                end -= 1
+                if end > 0 && bytes[end - 1] == 13 { end -= 1 }
+                if end == 0 && !row.insideQuote() { continue }
+            }
+            for i in (0 as usize)..end {
+                if !row.consume(bytes[i]) {
+                    self.ended = true
+                    return .err(.malformed(self.number + 1, self.line, i + 1))
+                }
+            }
+            if row.insideQuote() {
+                if !terminated {
+                    self.ended = true
+                    return .err(.malformed(self.number + 1, self.line, end + 1))
+                }
+                row.field.writeByte(10)
+                continue
+            }
+            row.endField()
+            self.number += 1
+            self.ended = !terminated
+            if !self.variableWidth {
+                if var expected = self.expected {
+                    if expected != row.cells.len() {
+                        self.ended = true
+                        return .err(.fieldCount(self.number, expected, row.cells.len()))
+                    }
+                } else { self.expected = .some(row.cells.len()) }
+            }
+            return .ok(.some(row.cells))
+        }
+    }
+
+    public func readAll() -> Result[List[Record], CsvError] {
+        rows := List[Record]::new()
+        while var row = self.read()! { rows.append(row) }
+        return .ok(rows)
+    }
+}
