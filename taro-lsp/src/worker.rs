@@ -84,8 +84,17 @@ pub fn run(environment: Environment) -> io::Result<()> {
         let result = if is_cancelled(&cancelled, stamp.revision) {
             Ok(None)
         } else {
-            let result =
+            let mut result =
                 workspace.analyze(stamp.revision, edit, &environment, Arc::clone(&cancelled));
+            // A changed embedded asset can invalidate a dependency whose .tr
+            // sources still match. Recheck it in this same editor revision.
+            if result.is_err()
+                && workspace.dependencies.discard_unloadable()
+                && !is_cancelled(&cancelled, stamp.revision)
+            {
+                result =
+                    workspace.analyze(stamp.revision, None, &environment, Arc::clone(&cancelled));
+            }
             if result.is_err() {
                 workspace.dependencies.forget_checked();
             }
