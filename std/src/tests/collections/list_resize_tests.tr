@@ -15,3 +15,18 @@ func resizeDetachAndTruncate() {
     assertEqual(calls, 2, "factory only runs for new slots")
     assertEqual(tail, [2, 3], "suffix unchanged")
 }
+
+@test
+func splitOffAcceptsBothEndpoints() {
+    var values: List[int32] = [3, 5]
+    assertEqual(values.splitOff(at: values.len()).len(), 0 as usize, "empty suffix")
+    assertEqual(values.splitOff(at: 0), [3, 5], "whole suffix")
+    assertEqual(values.len(), 0 as usize, "source is empty")
+}
+
+@test
+@expectPanic("list range out of range")
+func splitOffPastEndPanics() {
+    var values: List[int32] = [1]
+    _ = values.splitOff(at: 2)
+}
